@@ -1,0 +1,285 @@
+// PaneTest.cs: runs the real Task Pane (WebView2 + the bundled site) in a plain window, without SolidWorks.
+// A fake bridge stands in for SolidWorks and records what "Insert into assembly" asks for.
+// Build and run with tests\PaneTest.ps1. Exit code 0 = every check passed.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using FsbSolidWorksAddin;
+using Microsoft.Web.WebView2.Core;
+
+static class PaneTest
+{
+    static int failures, checks;
+    static string outDir;
+
+    static void Check(bool ok, string what)
+    {
+        checks++;
+        if (!ok) failures++;
+        Console.WriteLine((ok ? "ok    " : "FAIL  ") + what);
+    }
+
+    sealed class FakeBridge : ISwBridge
+    {
+        public string Name;
+        public List<StackPart> Parts;
+        public IDictionary<string, string> Local;
+        public HashSet<string> Taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Taken name" };
+        public string VersionText { get { return "2022 / 30.1 (fake)"; } }
+        public PartInfo ReadActivePart() { return new PartInfo { Message = "No document is open. Open a part to read its info." }; }
+        public string ActiveAssemblyTitle() { return "Frame.SLDASM"; }
+        public string PlanSubAssembly(string asm, string name, out string subPath)
+        {
+            subPath = Path.Combine(outDir, name + ".SLDASM");
+            return Taken.Contains(name) ? "A sub-assembly called \"" + name + "\" already exists. Choose another name." : null;
+        }
+        public InsertReport InsertStack(string asm, string name, IList<StackPart> parts, IDictionary<string, string> local)
+        {
+            Name = name; Parts = parts.ToList(); Local = local;
+            var r = new InsertReport { SubAssembly = Path.Combine(outDir, name + ".SLDASM") };
+            r.Lines.Add("OK      fake insert of " + parts.Count + " parts");
+            return r;
+        }
+        public string OneTitle, OneStep;
+        public InsertReport InsertPart(string asm, string title, string step)
+        {
+            OneTitle = title; OneStep = step;
+            var r = new InsertReport { SubAssembly = Path.Combine(outDir, title + ".sldprt") };
+            r.Lines.Add("OK      fake insert of " + title);
+            return r;
+        }
+    }
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        outDir = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "FsbPaneTest");
+        Directory.CreateDirectory(outDir);
+        SiteFiles.CacheRoot = Path.Combine(outDir, "cache");   // never touch the real cache
+        if (args.Length > 1) SiteFiles.StepRoot = args[1];     // the STEP library (the site's step folder, read only)
+        var form = new Form { ClientSize = new Size(380, 900), Text = "Fastener Stack Builder pane test", StartPosition = FormStartPosition.Manual, Location = new Point(-2000, 0), ShowInTaskbar = false };
+        var bridge = new FakeBridge();
+        var pane = new TaskPaneHost { Dock = DockStyle.Fill };
+        pane.UseBridge(bridge);
+        form.Controls.Add(pane);
+        int code = 1;
+        form.Shown += async (s, e) =>
+        {
+            try
+            {
+                await Run(pane, bridge);
+                // A second pane in the same process, as when the add-in is unticked and ticked again in one session.
+                form.Controls.Remove(pane);
+                pane.Dispose();
+                var again = new TaskPaneHost { Dock = DockStyle.Fill };
+                again.UseBridge(bridge);
+                form.Controls.Add(again);
+                Check(await Until(() => Ready(again), 60000), "a second pane in the same process loads the page");
+                code = failures == 0 ? 0 : 1;
+            }
+            catch (Exception ex) { Console.WriteLine("FAIL  harness: " + ex); code = 1; }
+            Console.WriteLine(checks + " checks, " + failures + " failed.");
+            form.Close();
+        };
+        Application.Run(form);
+        return code;
+    }
+
+    static async Task<string> Js(TaskPaneHost pane, string script)
+    {
+        return await pane.Web.ExecuteScriptAsync(script);
+    }
+
+    static async Task<bool> Until(Func<Task<bool>> cond, int ms)
+    {
+        var end = DateTime.Now.AddMilliseconds(ms);
+        while (DateTime.Now < end) { if (await cond()) return true; await Task.Delay(200); }
+        return false;
+    }
+
+    static async Task<bool> Ready(TaskPaneHost pane)
+    {
+        if (pane.Web.CoreWebView2 == null) return false;
+        string r = await Js(pane, "(function(){try{var x=window.fsbExport&&fsbExport();return !!x&&!x.error;}catch(e){return false;}})()");
+        return r == "true";
+    }
+
+    static async Task Run(TaskPaneHost pane, FakeBridge bridge)
+    {
+        var ser = new JavaScriptSerializer();
+        Check(await Until(() => Ready(pane), 60000), "the bundled page loads and the bridge sees the STEP catalogue (served through the step/ handler)");
+
+        // 1. The default stack: hex M8, washer, two 8 mm plates, washer, nut.
+        StackExport x = StackExport.Parse(await Js(pane, "JSON.stringify(fsbExport())"));
+        Check(x.Error == null && x.Parts.Count == 4, "default stack exports 4 fasteners (plates left out): " + string.Join(", ", x.Parts.Select(p => p.Path + "@" + p.Z)));
+        Check(x.Parts.Count == 4 && x.Parts[0].Bolt && x.Parts[0].Path.StartsWith("std/hex/M8x", StringComparison.Ordinal) && x.Parts[0].Z == 0, "bolt is the std hex M8 file at z 0");
+        Check(x.Parts.Count == 4 && x.Parts[1].Path == "part/w-plain/M8.step" && Math.Abs(x.Parts[1].Z) < 1e-9, "washer under the head at z 0");
+        Check(x.Parts.Count == 4 && Math.Abs(x.Parts[2].Z - 17.6) < 1e-6 && Math.Abs(x.Parts[3].Z - 19.2) < 1e-6 && x.Parts[3].Path == "part/n-hex/M8.step",
+            "washer and nut below the plates at z 17.6 and 19.2 (1.6 + 8 + 8, then + 1.6)");
+
+        // 2. The name box follows the page until the user types.
+        Check(await Until(() => Task.FromResult(pane.NameBox.Text.Length > 0), 5000) && pane.NameBox.Text.Contains("M8 x"), "name box suggests a name from the stack: " + pane.NameBox.Text);
+
+        // 3. Name checks happen before anything is downloaded or built.
+        Button insert = (Button)typeof(TaskPaneHost).GetField("insertButton", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(pane);
+        foreach (var bad in new[] { "a:b", "", "CON", "Taken name" })
+        {
+            pane.NameBox.Text = bad;
+            insert.PerformClick();
+            await Task.Delay(300);
+            Check(bridge.Name == null && pane.StatusText.Length > 0 && (pane.StatusText.Contains("cannot") || pane.StatusText.Contains("Enter a name") || pane.StatusText.Contains("reserves") || pane.StatusText.Contains("already exists")),
+                "name \"" + bad + "\" is refused: " + pane.StatusText);
+        }
+
+        // 4. A good name: the STEP files are found in the local library and handed to the bridge.
+        pane.NameBox.Text = "Bracket bolt A";
+        insert.PerformClick();
+        Check(await Until(() => Task.FromResult(bridge.Name != null), 60000), "Insert reaches the bridge with the typed name: " + bridge.Name);
+        Check(bridge.Parts != null && bridge.Parts.Count == 4, "4 parts are passed to the sub-assembly");
+        Check(bridge.Local != null && bridge.Local.Count == 3 && bridge.Local.Values.All(f => File.Exists(f) && File.ReadAllText(f).StartsWith("ISO-10303", StringComparison.Ordinal)),
+            "3 unique STEP files found in the local library and valid (two washers share one file)");
+        Check(pane.StatusText.Contains("Bracket bolt A") && pane.StatusText.Contains("Frame.SLDASM"), "status reports the insert: " + pane.StatusText);
+
+        // 5. The page's own "Download STEP" requests go through the same handler.
+        await Js(pane, "window.__t=null;fetch('step/index.json').then(r=>window.__t=r.status+' '+r.headers.get('content-type')).catch(e=>window.__t='error '+e)");
+        await Until(async () => await Js(pane, "window.__t") != "null", 30000);
+        string idx = await Js(pane, "window.__t");
+        Check(idx.Contains("200 application/json"), "step/index.json is served from the local library: " + idx);
+        // ExecuteScriptAsync does not wait for promises, so the result is parked in a global and polled.
+        await Js(pane, "window.__t=null;fetch('step/part/n-hex/M8.step').then(r=>r.text().then(x=>window.__t=r.status+' '+x.slice(0,9))).catch(e=>window.__t='error '+e)");
+        await Until(async () => await Js(pane, "window.__t") != "null", 30000);
+        string code = await Js(pane, "window.__t");
+        Check(code.Contains("200 ISO-10303"), "page fetch of step/part/n-hex/M8.step is served: " + code);
+        await Js(pane, "window.__t=null;fetch('step/..%2F..%2Fweb%2Findex.html').then(r=>window.__t=r.status).catch(e=>window.__t='error')");
+        await Until(async () => await Js(pane, "window.__t") != "null", 30000);
+        string escaped = await Js(pane, "window.__t");
+        Check(escaped != "200", "an escaping path under step/ is refused (" + escaped + ")");
+
+        // The page's "Download STEP" is an <a download> link: clicking one must start a download of the served file.
+        string downloadUri = null;
+        EventHandler<CoreWebView2DownloadStartingEventArgs> onDownload = (s, e) => { downloadUri = e.DownloadOperation.Uri; e.Cancel = true; };
+        pane.Web.CoreWebView2.DownloadStarting += onDownload;
+        await Js(pane, "(function(){var a=document.createElement('a');a.href='step/part/n-hex/M8.step';a.download='M8.hex-nut.step';document.body.appendChild(a);a.click();a.remove();})()");
+        await Until(() => Task.FromResult(downloadUri != null), 15000);
+        pane.Web.CoreWebView2.DownloadStarting -= onDownload;
+        Check(downloadUri != null && downloadUri.EndsWith("/step/part/n-hex/M8.step", StringComparison.Ordinal), "a Download STEP link starts a download (" + downloadUri + ")");
+
+        // Fully offline: a full reload asks nothing of any host but the add-in's own.
+        var outside = new List<string>();
+        EventHandler<CoreWebView2WebResourceRequestedEventArgs> watch = (s, e) => { if (!e.Request.Uri.StartsWith("https://" + TaskPaneHost.Host + "/", StringComparison.Ordinal)) outside.Add(e.Request.Uri); };
+        pane.Web.CoreWebView2.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+        pane.Web.CoreWebView2.WebResourceRequested += watch;
+        pane.Web.CoreWebView2.Reload();
+        await Task.Delay(1000);
+        Check(await Until(() => Ready(pane), 30000) && outside.Count == 0, "a reload loads with no request outside the add-in (" + string.Join(", ", outside) + ")");
+        pane.Web.CoreWebView2.WebResourceRequested -= watch;
+        pane.Web.CoreWebView2.RemoveWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+
+        // 6. Screens: light and dark, as the pane shows them.
+        await Js(pane, "document.documentElement.setAttribute('data-theme','light')");
+        await Task.Delay(500);
+        await Shot(pane, "pane_light.png");
+        await Js(pane, "document.documentElement.setAttribute('data-theme','dark')");
+        await Task.Delay(500);
+        await Shot(pane, "pane_dark.png");
+        await Js(pane, "document.documentElement.setAttribute('data-theme','light')");
+
+        // 7. Stacks for the library-frame check (tests\frame_check.py): every bolt head, and directional nuts on both sides.
+        var cases = new List<object>();
+        string[] heads = { "hex", "cap", "low", "button", "flbtn", "flange", "csk", "cskph", "pan", "torx", "cheese", "carriage" };
+        var stacks = heads.Select(h => new { head = h, size = "M8", stack = new object[] { W("w-plain"), P(10), P(12), W("w-plain"), W("n-hex") } }).Cast<object>().ToList();
+        stacks.Add(new { head = "hex", size = "M10", stack = new object[] { W("n-flange"), P(10), P(12), W("w-cone"), W("n-flange") } });
+        stacks.Add(new { head = "cap", size = "M6", stack = new object[] { W("w-spring"), P(6.5), P(10), W("w-plain"), W("w-spring"), W("n-nyloc") } });
+        stacks.Add(new { head = "rivet", rivet = "4.8", stack = new object[] { P(3), P(3) } });
+        foreach (string h in new[] { "hex", "cap931", "csk", "hex931" })   // JC catalogue: its own set of STEP files
+            stacks.Add(new { head = h, size = "M8", jc = true, jcMat = "B4", stack = new object[] { W("w-plain"), P(10), P(12), W("w-plain"), W("n-hex") } });
+        foreach (object stack in stacks)
+        {
+            await Js(pane, "localStorage.setItem('fastener-stack-v3'," + ser.Serialize(ser.Serialize(stack)) + ")");
+            pane.Web.CoreWebView2.Reload();
+            await Task.Delay(800);
+            await Until(() => Ready(pane), 30000);
+            cases.Add(ser.DeserializeObject(ser.Deserialize<string>(await Js(pane, "JSON.stringify(fsbExport())"))));
+        }
+        File.WriteAllText(Path.Combine(outDir, "frames.json"), ser.Serialize(cases));
+        Check(cases.Count == stacks.Count, "exported " + cases.Count + " stacks to frames.json for the frame check");
+
+        // Part names: the page's download name, size.type[-JC part number], usable as a file name as is.
+        var files = cases.Cast<Dictionary<string, object>>().Select(c => new { jc = (bool)c["jc"], files = ((object[])c["parts"]).Cast<Dictionary<string, object>>().Select(p => (string)p["file"]).ToList() }).ToList();
+        var all = files.SelectMany(c => c.files).ToList();
+        Check(all.Count > 0 && all.All(f => !string.IsNullOrEmpty(f) && SubAssemblyName.FileName(f) == f && System.Text.RegularExpressions.Regex.IsMatch(f, @"^[M\d][\d.]*(x\d+)?\.\S")),
+            "every part has a file name like the page's download (" + all.Count + " names), e.g. " + all.First());
+        var jcFiles = files.Where(c => c.jc).SelectMany(c => c.files).ToList();
+        Check(jcFiles.Count > 0 && jcFiles.All(f => System.Text.RegularExpressions.Regex.IsMatch(f, @"-[A-Z0-9]{6,}$")),
+            "JC part names end in the JC part number: " + string.Join(" | ", jcFiles.Distinct().Take(4)));
+        Check(files.Where(c => !c.jc).SelectMany(c => c.files).All(f => !System.Text.RegularExpressions.Regex.IsMatch(f, @"-[A-Z0-9]{6,}$")),
+            "standard-catalogue names have no part number: " + string.Join(" | ", files.Where(c => !c.jc).SelectMany(c => c.files).Distinct().Take(4)));
+        // 6. Tabs (UI spec): each page shows only its own blocks; tapping a part in the parts list opens Modify.
+        string vis = "(function(){function v(s){var e=document.querySelector(s);return !!e&&e.getClientRects().length>0;}"
+            + "return [v('section.sheet'),v('#plates'),v('#catStep'),v('#bom'),v('#specs'),v('#insp'),v('#fsbChips')].map(Number).join('');})()";
+        var want = new Dictionary<string, string> { { "build", "1100000" }, { "parts", "0001100" }, { "search", "0010000" }, { "modify", "0000011" } };
+        foreach (var kv in want)
+        {
+            await Js(pane, "fsbTab('" + kv.Key + "')");
+            string got = (await Js(pane, vis)).Trim('"');
+            Check(got == kv.Value, "tab " + kv.Key + " shows sheet,plates,catalogue,bom,specs,inspector,chips = " + got + " (want " + kv.Value + ")");
+            await Shot(pane, "tab-" + kv.Key + ".png");
+        }
+        await Js(pane, "fsbTab('parts');document.querySelector('#bom .brow').click()");
+        string after = (await Js(pane, "document.body.getAttribute('data-fsb-tab')+'|'+document.querySelectorAll('#fsbChips button[data-id]').length+'|'+(document.getElementById('insp').textContent.length>0)")).Trim('"');
+        Check(after.StartsWith("modify|", StringComparison.Ordinal) && !after.StartsWith("modify|0") && after.EndsWith("|true"), "a parts-list row opens Modify with the part chips and its inspector: " + after);
+        await Shot(pane, "tab-modify-selected.png");
+
+        // 7. Find one part (Search tab): size + words, group filters, and Insert sends just that file to the add-in.
+        await Js(pane, "fsbTab('search')");
+        string allen = (await Js(pane, "fsbFind('M8x25 allen').map(function(r){return r.path;}).join(' ')")).Trim('"');
+        // the page is in whichever catalogue the earlier checks left it (JC here): results come from that library
+        Check(allen.Split(' ').Any(p => p == "std/cap/M8x25.step" || p == "jc/cap/M8x25.step") && allen.Split(' ').All(p => p.EndsWith("/M8x25.step", StringComparison.Ordinal)),
+            "\"M8x25 allen\" finds the cap screw M8x25 and only M8x25 files: " + allen);
+        string nuts = (await Js(pane, "fsbFind('M8','nuts').map(function(r){return r.path;}).join(' ')")).Trim('"');
+        Check(nuts.Length > 0 && nuts.Split(' ').All(p => p.StartsWith("part/n-", StringComparison.Ordinal) && p.EndsWith("/M8.step", StringComparison.Ordinal)),
+            "the Nuts filter shows only M8 nuts: " + nuts);
+        string washers = (await Js(pane, "fsbFind('washer m6','washers').map(function(r){return r.path;}).join(' ')")).Trim('"');
+        Check(washers.Contains("part/w-plain/M6.step") && washers.Split(' ').All(p => p.StartsWith("part/w-", StringComparison.Ordinal) && p.EndsWith("/M6.step", StringComparison.Ordinal)),
+            "\"washer m6\" with the Washers filter lists the M6 washers: " + washers);
+        await Js(pane, "fsbFind('M8x25 allen')");
+        await Shot(pane, "tab-search-find.png");
+        await Js(pane, "document.querySelector('#fsbRes button[data-i]').click()");
+        Check(await Until(() => Task.FromResult(bridge.OneTitle != null), 10000) && bridge.OneTitle.StartsWith("M8x25.Allen bolt", StringComparison.Ordinal)
+            && File.Exists(bridge.OneStep) && bridge.OneStep.EndsWith(@"\cap\M8x25.step", StringComparison.OrdinalIgnoreCase),
+            "Insert on a result inserts only that part: " + bridge.OneTitle + " <- " + bridge.OneStep);
+        Check(pane.StatusText.Contains("inserted at the origin of Frame.SLDASM"), "status reports the single-part insert: " + pane.StatusText);
+        await Js(pane, "fsbFind('','all')");
+        await Js(pane, "fsbTab('build')");
+        await Js(pane, "localStorage.removeItem('fastener-stack-v3')");
+    }
+
+    static object W(string t) { return new { t = t }; }
+    static object P(double mm) { return new { t = "plate", mm = mm }; }
+
+    static async Task Shot(TaskPaneHost pane, string name)
+    {
+        // The page through WebView2's own capture, the native strip through DrawToBitmap, stacked as in the pane.
+        string png = Path.Combine(outDir, name);
+        using (var ms = new MemoryStream())
+        {
+            await pane.Web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, ms);
+            using (var page = Image.FromStream(new MemoryStream(ms.ToArray())))
+            using (var all = new Bitmap(pane.Width, pane.Height))
+            using (var g = Graphics.FromImage(all))
+            {
+                pane.DrawToBitmap(all, new Rectangle(0, 0, pane.Width, pane.Height));
+                g.DrawImage(page, pane.Web.Left, pane.Web.Top, pane.Web.Width, pane.Web.Height);
+                all.Save(png, ImageFormat.Png);
+            }
+        }
+        Check(File.Exists(png), "screenshot " + png);
+    }
+}
