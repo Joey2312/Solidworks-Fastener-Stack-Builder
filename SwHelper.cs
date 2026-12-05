@@ -1,4 +1,4 @@
-// SwHelper.cs
+﻿// SwHelper.cs
 // The pane's SolidWorks calls (AddIn.cs holds the connect, Task Pane and registration calls).
 // Only SolidWorks 2021 (API revision 29) members are called directly.
 // Each public method catches its own exceptions and reports them, so no SolidWorks call escapes into the UI thread.
@@ -173,7 +173,7 @@ namespace FsbSolidWorksAddin
                 if (sub == null) throw new InvalidOperationException("SolidWorks could not create an assembly from " + template);
                 opened.Add(sub.GetTitle());
                 var subAsm = (IAssemblyDoc)sub;
-                math = (MathUtility)swApp.GetMathUtility();
+                math = (MathUtility)(object)swApp.GetMathUtility();
                 foreach (StackPart p in parts)
                 {
                     Component2 comp = subAsm.AddComponent5(files[p.Path], (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
@@ -263,7 +263,7 @@ namespace FsbSolidWorksAddin
                 if (parentAsm == null) throw new InvalidOperationException("could not activate the assembly " + assemblyTitle + " (error " + activateErrors + ")");
                 Component2 comp = parentAsm.AddComponent5(sldprt, (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
                 if (comp == null) throw new InvalidOperationException("AddComponent5 could not add " + sldprt + " to " + assemblyTitle);
-                math = (MathUtility)swApp.GetMathUtility();
+                math = (MathUtility)(object)swApp.GetMathUtility();
                 Place(parentModel, parentAsm, comp, math, new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 });
                 report.Lines.Add("ADDED   " + comp.Name2 + " to " + assemblyTitle + " at its origin");
                 parentModel.GraphicsRedraw2();
@@ -292,7 +292,7 @@ namespace FsbSolidWorksAddin
         /// </summary>
         private static void Place(IModelDoc2 asmModel, IAssemblyDoc asm, Component2 comp, MathUtility math, double[] arrayData)
         {
-            var xform = (MathTransform)math.CreateTransform(arrayData);
+            var xform = (MathTransform)(object)math.CreateTransform(arrayData);
             bool wasFixed = comp.IsFixed();
             try
             {
@@ -358,7 +358,7 @@ namespace FsbSolidWorksAddin
                 return sldprt;
             }
 
-            var doc = swApp.LoadFile4(stepPath, "", swApp.GetImportFileData(stepPath), ref errors) as IModelDoc2;
+            var doc = swApp.LoadFile4(stepPath, "", (object)swApp.GetImportFileData(stepPath), ref errors) as IModelDoc2;
             if (doc == null) throw new InvalidOperationException("SolidWorks could not import " + Path.GetFileName(stepPath) + " (error " + errors + ")");
             if (doc.GetType() != (int)swDocumentTypes_e.swDocPART)
             {
