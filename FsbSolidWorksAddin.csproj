@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <!--
   FsbSolidWorksAddin: one x64 .NET Framework 4.8 class library for SolidWorks 2021 and every later release.
   It is compiled against the SolidWorks 2021 interop assemblies (API revision 29). Point SwApiDir at the

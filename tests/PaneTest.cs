@@ -40,18 +40,20 @@ static class PaneTest
             subPath = Path.Combine(outDir, name + ".SLDASM");
             return Taken.Contains(name) ? "A sub-assembly called \"" + name + "\" already exists. Choose another name." : null;
         }
-        public InsertReport InsertStack(string asm, string name, IList<StackPart> parts, IDictionary<string, string> local)
+        public double? Seat;
+        public InsertReport InsertStack(string asm, string name, IList<StackPart> parts, IDictionary<string, string> local, double? seat)
         {
-            Name = name; Parts = parts.ToList(); Local = local;
+            Name = name; Parts = parts.ToList(); Local = local; Seat = seat;
             var r = new InsertReport { SubAssembly = Path.Combine(outDir, name + ".SLDASM") };
             r.Lines.Add("OK      fake insert of " + parts.Count + " parts");
             return r;
         }
         public string OneTitle, OneStep;
-        public InsertReport InsertPart(string asm, string title, string step)
+        public bool OnePlace;
+        public InsertReport InsertPart(string asm, string title, string step, bool place)
         {
-            OneTitle = title; OneStep = step;
-            var r = new InsertReport { SubAssembly = Path.Combine(outDir, title + ".sldprt") };
+            OneTitle = title; OneStep = step; OnePlace = place;
+            var r = new InsertReport { SubAssembly = Path.Combine(outDir, title + ".sldprt"), Placing = place };
             r.Lines.Add("OK      fake insert of " + title);
             return r;
         }
@@ -146,6 +148,24 @@ static class PaneTest
         Check(bridge.Local != null && bridge.Local.Count == 3 && bridge.Local.Values.All(f => File.Exists(f) && File.ReadAllText(f).StartsWith("ISO-10303", StringComparison.Ordinal)),
             "3 unique STEP files found in the local library and valid (two washers share one file)");
         Check(pane.StatusText.Contains("Bracket bolt A") && pane.StatusText.Contains("Frame.SLDASM"), "status reports the insert: " + pane.StatusText);
+        // Mating to a picked edge: the seat is the top plate's surface (1.6, under the head washer), and the part on it is
+        // that washer, whose file has its bottom at z 1.6.
+        double seatFileZ; bool seatFaces;
+        int seatIdx = bridge.Seat == null ? -2 : StackExport.SeatPart(bridge.Parts, bridge.Seat.Value, out seatFileZ, out seatFaces);
+        Check(bridge.Seat != null && Math.Abs(bridge.Seat.Value - 1.6) < 1e-9, "the page exports the top plate's surface as the seat: " + bridge.Seat);
+        Check(seatIdx == 1 && StackExport.SeatPart(bridge.Parts, 1.6, out seatFileZ, out seatFaces) == 1 && Math.Abs(seatFileZ - 1.6) < 1e-9 && seatFaces,
+            "the washer under the head is the part on the plate, its file bottom at z 1.6 (index " + seatIdx + ")");
+        var flipped = new List<StackPart> { new StackPart { Bolt = true, Z = 0 }, new StackPart { Z = 0, H = 2, Flip = true } };
+        Check(StackExport.SeatPart(flipped, 2, out seatFileZ, out seatFaces) == 1 && seatFileZ == 0 && seatFaces, "a flipped part on the plate has its seat at its file's z 0");
+        var csk = new List<StackPart> { new StackPart { Bolt = true, Z = 0, Path = "jc/csk/M8x40.step" } };
+        var hex = new List<StackPart> { new StackPart { Bolt = true, Z = 0, Path = "std/hex/M8x40.step" } };
+        Check(StackExport.SeatPart(csk, 0, out seatFileZ, out seatFaces) == 0 && !seatFaces && StackExport.SeatPart(hex, 0, out seatFileZ, out seatFaces) == 0 && seatFaces,
+            "a bolt head on the plate: a hex underside faces the plate, a countersunk head's top faces away");
+        double[] xf = StackExport.PlaceAt(new[] { 0.1, 0.2, 0.3 }, new[] { 0.0, -2.0, 0.0 }, 1.6);
+        double[] seatPt = Enumerable.Range(0, 3).Select(k => 0.0016 * xf[6 + k] + xf[9 + k]).ToArray();   // (0,0,seat) * R + T
+        double det = xf[0] * (xf[4] * xf[8] - xf[5] * xf[7]) - xf[1] * (xf[3] * xf[8] - xf[5] * xf[6]) + xf[2] * (xf[3] * xf[7] - xf[4] * xf[6]);
+        Check(Math.Abs(seatPt[0] - 0.1) + Math.Abs(seatPt[1] - 0.2) + Math.Abs(seatPt[2] - 0.3) < 1e-12 && Math.Abs(xf[7] + 1) < 1e-12 && Math.Abs(det - 1) < 1e-12,
+            "PlaceAt puts the seat on the edge centre with the bolt axis into the plate (rotation det " + det + ")");
 
         // 5. The page's own "Download STEP" requests go through the same handler.
         await Js(pane, "window.__t=null;fetch('step/index.json').then(r=>window.__t=r.status+' '+r.headers.get('content-type')).catch(e=>window.__t='error '+e)");
@@ -198,6 +218,8 @@ static class PaneTest
         stacks.Add(new { head = "hex", size = "M10", stack = new object[] { W("n-flange"), P(10), P(12), W("w-cone"), W("n-flange") } });
         stacks.Add(new { head = "cap", size = "M6", stack = new object[] { W("w-spring"), P(6.5), P(10), W("w-plain"), W("w-spring"), W("n-nyloc") } });
         stacks.Add(new { head = "rivet", rivet = "4.8", stack = new object[] { P(3), P(3) } });
+        foreach (string h in new[] { "hex", "csk" })   // heads straight on the plate (the mate's seat is the head itself)
+            stacks.Add(new { head = h, size = "M8", stack = new object[] { P(10), P(12), W("w-plain"), W("n-hex") } });
         foreach (string h in new[] { "hex", "cap931", "csk", "hex931" })   // JC catalogue: its own set of STEP files
             stacks.Add(new { head = h, size = "M8", jc = true, jcMat = "B4", stack = new object[] { W("w-plain"), P(10), P(12), W("w-plain"), W("n-hex") } });
         foreach (object stack in stacks)
@@ -255,7 +277,13 @@ static class PaneTest
         Check(await Until(() => Task.FromResult(bridge.OneTitle != null), 10000) && bridge.OneTitle.StartsWith("M8x25.Allen bolt", StringComparison.Ordinal)
             && File.Exists(bridge.OneStep) && bridge.OneStep.EndsWith(@"\cap\M8x25.step", StringComparison.OrdinalIgnoreCase),
             "Insert on a result inserts only that part: " + bridge.OneTitle + " <- " + bridge.OneStep);
-        Check(pane.StatusText.Contains("inserted at the origin of Frame.SLDASM"), "status reports the single-part insert: " + pane.StatusText);
+        Check(bridge.OnePlace && pane.StatusText.Contains("click to place"), "Place with the mouse is on by default and starts Insert Component: " + pane.StatusText);
+        await Js(pane, "var c=document.getElementById('fsbPlace');c.checked=false;c.dispatchEvent(new Event('change'))");
+        bridge.OneTitle = null;
+        await Js(pane, "document.querySelector('#fsbRes button[data-i]').click()");
+        Check(await Until(() => Task.FromResult(bridge.OneTitle != null), 10000) && !bridge.OnePlace && pane.StatusText.Contains("inserted at the origin of Frame.SLDASM"),
+            "with Place unticked the part goes to the origin: " + pane.StatusText);
+        await Js(pane, "localStorage.removeItem('fsb-place')");
         await Js(pane, "fsbFind('','all')");
         await Js(pane, "fsbTab('build')");
         await Js(pane, "localStorage.removeItem('fastener-stack-v3')");

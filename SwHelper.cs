@@ -1,10 +1,11 @@
-﻿// SwHelper.cs
+// SwHelper.cs
 // The pane's SolidWorks calls (AddIn.cs holds the connect, Task Pane and registration calls).
 // Only SolidWorks 2021 (API revision 29) members are called directly.
 // Each public method catches its own exceptions and reports them, so no SolidWorks call escapes into the UI thread.
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
@@ -132,7 +133,7 @@ namespace FsbSolidWorksAddin
         /// 3. the sub-assembly is added to the parent at the parent's origin and its window is closed.
         /// With no parent assembly open, the sub-assembly stays open instead. Runs on the UI thread.
         /// </summary>
-        public InsertReport InsertStack(string assemblyTitle, string name, IList<StackPart> parts, IDictionary<string, string> localSteps)
+        public InsertReport InsertStack(string assemblyTitle, string name, IList<StackPart> parts, IDictionary<string, string> localSteps, double? seat)
         {
             var report = new InsertReport();
             var opened = new List<string>(); // titles of documents this call opened and must close
@@ -145,6 +146,17 @@ namespace FsbSolidWorksAddin
                 IModelDoc2 parent = assemblyTitle == null ? null : FindOpenDocument(assemblyTitle);
                 if (assemblyTitle != null && parent == null)
                     report.Lines.Add("NOTE    The assembly " + assemblyTitle + " was closed before the insert; the sub-assembly is created on its own.");
+                math = (MathUtility)(object)swApp.GetMathUtility();
+                // A circular edge selected in the assembly is read now: opening and saving documents below drops the selection.
+                double seatFileZ = 0; bool seatFaces = true;
+                int seatIndex = seat == null ? -1 : StackExport.SeatPart(parts, seat.Value, out seatFileZ, out seatFaces);
+                MateTarget target = parent == null ? null : CaptureTarget(parent, math, report);
+                if (target != null && seatIndex < 0)
+                {
+                    report.Lines.Add("NOTE    No part of this stack sits on a plate (" + (seat == null ? "the stack has no plate" : "nothing ends at the top plate") + "), so it is not mated to the selected edge.");
+                    target = null;
+                }
+                string seatName = null;
                 string folder = Path.GetDirectoryName(subPath);
                 Directory.CreateDirectory(folder);
                 if (parent != null && string.IsNullOrEmpty(parent.GetPathName()))
@@ -165,7 +177,7 @@ namespace FsbSolidWorksAddin
                     if (files.ContainsKey(p.Path)) continue;
                     string title = SubAssemblyName.FileName(p.File);
                     if (title == null || !titles.Add(title)) { title = SiteFiles.LocalTitle(p.Path); titles.Add(title); }
-                    files[p.Path] = OpenOrImport(localSteps[p.Path], Path.Combine(folder, title + ".sldprt"), opened);
+                    files[p.Path] = OpenOrImport(localSteps[p.Path], Path.Combine(folder, title + ".sldprt"), opened, report);
                 }
 
                 // 2. The sub-assembly. NewDocument makes it the active document, which AddComponent5 works on.
@@ -173,12 +185,13 @@ namespace FsbSolidWorksAddin
                 if (sub == null) throw new InvalidOperationException("SolidWorks could not create an assembly from " + template);
                 opened.Add(sub.GetTitle());
                 var subAsm = (IAssemblyDoc)sub;
-                math = (MathUtility)(object)swApp.GetMathUtility();
-                foreach (StackPart p in parts)
+                for (int i = 0; i < parts.Count; i++)
                 {
+                    StackPart p = parts[i];
                     Component2 comp = subAsm.AddComponent5(files[p.Path], (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
                     if (comp == null) throw new InvalidOperationException("AddComponent5 returned no component for " + p.Name);
                     Place(sub, subAsm, comp, math, StackExport.Transform(p));
+                    if (i == seatIndex) seatName = comp.Name2;
                     report.Lines.Add("OK      " + p.Name + " at " + Math.Round(p.Z, 2).ToString(System.Globalization.CultureInfo.InvariantCulture) + " mm" + (p.Flip ? " (turned over)" : ""));
                 }
                 sub.EditRebuild3();
@@ -198,15 +211,25 @@ namespace FsbSolidWorksAddin
                     return report;
                 }
 
-                // 3. Into the parent, at its origin; the user mates it where it belongs.
+                // 3. Into the parent: on the selected edge and mated there, else at its origin for the user to mate.
                 int activateErrors = 0;
                 var parentModel = swApp.ActivateDoc3(parent.GetTitle(), false, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref activateErrors) as IModelDoc2;
                 var parentAsm = parentModel as IAssemblyDoc;
                 if (parentAsm == null) throw new InvalidOperationException("could not activate the assembly " + assemblyTitle + " (error " + activateErrors + ")");
                 Component2 subComp = parentAsm.AddComponent5(subPath, (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
                 if (subComp == null) throw new InvalidOperationException("AddComponent5 could not add " + subPath + " to " + assemblyTitle);
-                Place(parentModel, parentAsm, subComp, math, new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 });
-                report.Lines.Add("ADDED   " + subComp.Name2 + " to " + assemblyTitle + " at its origin");
+                if (target != null)
+                {
+                    Place(parentModel, parentAsm, subComp, math, StackExport.PlaceAt(target.Centre, target.Down, seat.Value));
+                    report.AtEdge = true;
+                    report.Lines.Add("ADDED   " + subComp.Name2 + " to " + assemblyTitle + " on the selected edge");
+                    report.Mated = MateStack(parentModel, parentAsm, subComp, seatName, seatFileZ, seatFaces, target, report);
+                }
+                else
+                {
+                    Place(parentModel, parentAsm, subComp, math, new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 });
+                    report.Lines.Add("ADDED   " + subComp.Name2 + " to " + assemblyTitle + " at its origin");
+                }
                 parentModel.GraphicsRedraw2();
             }
             catch (Exception ex)
@@ -232,7 +255,7 @@ namespace FsbSolidWorksAddin
         /// assembly in Fasteners\, as for stacks) and added to the assembly that was active at the click, at its origin.
         /// With no assembly open, the part is opened on its own. report.SubAssembly holds the .sldprt path.
         /// </summary>
-        public InsertReport InsertPart(string assemblyTitle, string title, string stepPath)
+        public InsertReport InsertPart(string assemblyTitle, string title, string stepPath, bool place)
         {
             var report = new InsertReport();
             var opened = new List<string>();
@@ -245,7 +268,7 @@ namespace FsbSolidWorksAddin
                     ? Path.Combine(Path.GetDirectoryName(parentPath), "Fasteners")
                     : Path.Combine(SiteFiles.CacheRoot, "parts", "sw" + major);
                 Directory.CreateDirectory(folder);
-                string sldprt = OpenOrImport(stepPath, Path.Combine(folder, title + ".sldprt"), opened);
+                string sldprt = OpenOrImport(stepPath, Path.Combine(folder, title + ".sldprt"), opened, report);
                 report.SubAssembly = sldprt;
                 report.Lines.Add("PART    " + sldprt);
                 if (parent == null)
@@ -261,6 +284,19 @@ namespace FsbSolidWorksAddin
                 var parentModel = swApp.ActivateDoc3(parent.GetTitle(), false, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref activateErrors) as IModelDoc2;
                 var parentAsm = parentModel as IAssemblyDoc;
                 if (parentAsm == null) throw new InvalidOperationException("could not activate the assembly " + assemblyTitle + " (error " + activateErrors + ")");
+                if (place)
+                {
+                    // SolidWorks' own Insert Component: it lists the open documents and puts the chosen one on the pointer,
+                    // so the part stays open in its window (not closed below). 13 = swCommands_InsertComponents.
+                    int openErrors = 0, openWarnings = 0;
+                    swApp.OpenDoc6(sldprt, (int)swDocumentTypes_e.swDocPART, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref openErrors, ref openWarnings);
+                    opened.Clear();
+                    parentModel = swApp.ActivateDoc3(parent.GetTitle(), false, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref activateErrors) as IModelDoc2;
+                    if (!swApp.RunCommand(13, "")) throw new InvalidOperationException("SolidWorks did not start Insert Component");
+                    report.Placing = true;
+                    report.Lines.Add("PLACE   Insert Component started in " + assemblyTitle + ": click to place " + Path.GetFileName(sldprt));
+                    return report;
+                }
                 Component2 comp = parentAsm.AddComponent5(sldprt, (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
                 if (comp == null) throw new InvalidOperationException("AddComponent5 could not add " + sldprt + " to " + assemblyTitle);
                 math = (MathUtility)(object)swApp.GetMathUtility();
@@ -283,6 +319,191 @@ namespace FsbSolidWorksAddin
                 }
             }
             return report;
+        }
+
+        /// <summary>The circular edge picked in the assembly: where the stack goes (assembly space, metres) and its entities.</summary>
+        private sealed class MateTarget
+        {
+            public double[] Centre, Down;   // circle centre; unit axis pointing into the material (the way the bolt goes)
+            public object EdgeRef, FaceRef; // persistent references: selections and window switches do not survive
+            public string Text;
+        }
+
+        /// <summary>
+        /// Reads the one selected circular edge of the assembly, or returns null (no selection: insert at the origin as
+        /// before; anything else: a NOTE says why it was not used).
+        /// </summary>
+        private MateTarget CaptureTarget(IModelDoc2 asm, MathUtility math, InsertReport report)
+        {
+            try
+            {
+                var sm = (ISelectionMgr)(object)asm.SelectionManager;
+                int count = sm.GetSelectedObjectCount2(-1);
+                if (count == 0) return null;
+                var edge = count == 1 && sm.GetSelectedObjectType3(1, -1) == (int)swSelectType_e.swSelEDGES ? (object)sm.GetSelectedObject6(1, -1) as IEdge : null;
+                var curve = edge == null ? null : (object)edge.GetCurve() as ICurve;
+                if (curve == null || !curve.IsCircle())
+                {
+                    report.Lines.Add("NOTE    The selection in the assembly is not one circular edge, so the stack goes to the origin.");
+                    return null;
+                }
+                double[] centre, into; IFace2 planar;
+                if (!EdgeSeat(edge, out centre, out into, out planar))
+                {
+                    report.Lines.Add("NOTE    Could not tell which side of the selected edge is material, so the stack goes to the origin.");
+                    return null;
+                }
+                // The edge's geometry is in its part's own space: move it into the assembly with the component's transform.
+                var comp = (object)sm.GetSelectedObjectsComponent4(1, -1) as IComponent2;
+                MathTransform xf = comp == null ? null : (comp.GetTotalTransform(false) as MathTransform ?? comp.Transform2);
+                if (xf != null)
+                {
+                    centre = (double[])(object)((MathPoint)(object)((MathPoint)(object)math.CreatePoint(centre)).MultiplyTransform(xf)).ArrayData;
+                    into = (double[])(object)((MathVector)(object)((MathVector)(object)math.CreateVector(into)).MultiplyTransform(xf)).ArrayData;
+                }
+                var t = new MateTarget
+                {
+                    Centre = centre, Down = StackExport.Unit(into),
+                    EdgeRef = asm.Extension.GetPersistReference3(edge),
+                    FaceRef = planar == null ? null : asm.Extension.GetPersistReference3(planar),
+                    Text = (comp == null ? "" : comp.Name2 + ", ") + "edge D" + Math.Round(((double[])(object)curve.CircleParams)[6] * 2000, 2).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                };
+                Log.Write("mate target " + t.Text + " centre " + string.Join(",", t.Centre) + " down " + string.Join(",", t.Down) + (planar == null ? " (no planar face)" : ""));
+                return t;
+            }
+            catch (Exception ex)
+            {
+                Log.Write("CaptureTarget: " + ex);
+                report.Lines.Add("NOTE    Could not read the selected edge (" + ex.Message + "), so the stack goes to the origin.");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// A circular edge's centre, its axis pointing into the material it bounds, and its adjacent planar face (or null),
+        /// in the part's own space (metres). The material side is where the adjacent non-planar face (a hole's bore, a
+        /// boss's side) reaches along the axis.
+        /// </summary>
+        private static bool EdgeSeat(IEdge edge, out double[] centre, out double[] into, out IFace2 planar)
+        {
+            double[] cp = (double[])(object)((ICurve)(object)edge.GetCurve()).CircleParams;   // centre xyz, axis xyz, radius
+            centre = new[] { cp[0], cp[1], cp[2] };
+            double[] axis = StackExport.Unit(new[] { cp[3], cp[4], cp[5] });
+            into = null; planar = null;
+            double best = 0;
+            foreach (object o in (object[])(object)edge.GetTwoAdjacentFaces2() ?? new object[0])
+            {
+                var f = o as IFace2;
+                if (f == null) continue;
+                var surf = (object)f.GetSurface() as ISurface;
+                if (surf != null && surf.IsPlane()) { planar = planar ?? f; continue; }
+                double[] b = (double[])(object)f.GetBox();
+                double s = ((b[0] + b[3]) / 2 - centre[0]) * axis[0] + ((b[1] + b[4]) / 2 - centre[1]) * axis[1] + ((b[2] + b[5]) / 2 - centre[2]) * axis[2];
+                if (Math.Abs(s) > Math.Abs(best)) best = s;
+            }
+            if (Math.Abs(best) < 1e-7) return false;
+            into = best > 0 ? axis : new[] { -axis[0], -axis[1], -axis[2] };
+            return true;
+        }
+
+        /// <summary>
+        /// Mates the stack to the target: the face of the seated part that lies on the plate is coincident with the plate's
+        /// face (or with the selected edge when it has no flat face), and the part's circular edge there is concentric with
+        /// the selected edge. The stack is already in place, so the mates only hold it there. False, with the reason in the
+        /// report, when a mate is refused; the stack then stays placed but unmated.
+        /// </summary>
+        private bool MateStack(IModelDoc2 model, IAssemblyDoc asm, Component2 subComp, string seatName, double fileZ, bool facesPlate, MateTarget target, InsertReport report)
+        {
+            try
+            {
+                // The seated part inside the inserted sub-assembly, in the context of this assembly.
+                IComponent2 child = null;
+                foreach (object o in (object[])(object)subComp.GetChildren() ?? new object[0])
+                {
+                    var c = o as IComponent2;
+                    if (c != null && seatName != null && (c.Name2 == seatName || c.Name2.EndsWith("/" + seatName, StringComparison.OrdinalIgnoreCase))) child = c;
+                }
+                if (child == null) throw new InvalidOperationException("the part on the plate (" + seatName + ") was not found in the sub-assembly");
+                // Its flat face at the seat height and that face's largest circular edge on the axis. The face is looked for in
+                // the part's own space (file z, metres) and, should SolidWorks report it there, in this assembly's space, where
+                // the stack was just placed with its seat on the target's centre.
+                double z = fileZ / 1000.0;
+                var seen = new List<string>();
+                IFace2 seatFace = null; IEdge seatEdge = null; double seatR = 0;
+                object info;
+                foreach (object bo in (object[])(object)child.GetBodies3((int)swBodyType_e.swSolidBody, out info) ?? new object[0])
+                    foreach (object fo in (object[])(object)((IBody2)bo).GetFaces() ?? new object[0])
+                    {
+                        var f = (IFace2)fo;
+                        var surf = (object)f.GetSurface() as ISurface;
+                        if (surf == null || !surf.IsPlane()) continue;
+                        double[] pp = (double[])(object)surf.PlaneParams;   // normal xyz, point xyz
+                        seen.Add(string.Join(",", pp.Select(v => Math.Round(v, 6))));
+                        bool own = Math.Abs(Math.Abs(pp[2]) - 1) < 1e-6 && Math.Abs(pp[5] - z) < 1e-5;
+                        bool asmSpace = Math.Abs(Math.Abs(Dot(pp, 0, target.Down)) - 1) < 1e-6
+                            && Math.Abs(Dot(new[] { pp[3] - target.Centre[0], pp[4] - target.Centre[1], pp[5] - target.Centre[2] }, 0, target.Down)) < 1e-5;
+                        if (!own && !asmSpace) continue;
+                        foreach (object eo in (object[])(object)f.GetEdges() ?? new object[0])
+                        {
+                            var e = (IEdge)eo;
+                            var cu = (object)e.GetCurve() as ICurve;
+                            if (cu == null || !cu.IsCircle()) continue;
+                            double[] cp = (double[])(object)cu.CircleParams;
+                            bool onAxis = own ? Math.Abs(cp[0]) < 1e-6 && Math.Abs(cp[1]) < 1e-6
+                                : Math.Abs(cp[0] - target.Centre[0]) + Math.Abs(cp[1] - target.Centre[1]) + Math.Abs(cp[2] - target.Centre[2]) < 1e-5;
+                            if (!onAxis || cp[6] <= seatR) continue;
+                            seatFace = f; seatEdge = e; seatR = cp[6];
+                        }
+                    }
+                if (seatEdge == null)
+                {
+                    MathTransform t = child.GetTotalTransform(false) as MathTransform;
+                    Log.Write("mate seat not found on " + child.Name2 + " at file z " + fileZ + "; planar faces (normal, point): " + string.Join(" | ", seen)
+                        + "; transform " + (t == null ? "none" : string.Join(",", ((double[])(object)t.ArrayData).Select(v => Math.Round(v, 6)))));
+                    throw new InvalidOperationException("no flat face with a round edge was found on " + child.Name2 + " at the top of the plates");
+                }
+                // A face that looks down the stack onto the plate is anti-aligned with the plate's face; a countersunk head's
+                // flush top looks the same way as the plate's face (aligned).
+                Log.Write("mate seat " + child.Name2 + " z " + fileZ + " r " + seatR + (facesPlate ? " faces the plate" : " faces away (flush head)"));
+
+                int err;
+                object edgeObj = model.Extension.GetObjectByPersistReference3(target.EdgeRef, out err);
+                object faceObj = target.FaceRef == null ? null : model.Extension.GetObjectByPersistReference3(target.FaceRef, out err);
+                if (edgeObj == null) throw new InvalidOperationException("the selected edge could not be found again (error " + err + ")");
+                var sm = (ISelectionMgr)(object)model.SelectionManager;
+                var data = (SelectData)(object)sm.CreateSelectData();
+                data.Mark = 1;
+
+                model.ClearSelection2(true);
+                bool picked = ((IEntity)(faceObj ?? edgeObj)).Select4(false, data) & ((IEntity)seatFace).Select4(true, data);
+                int align = faceObj == null ? (int)swMateAlign_e.swMateAlignCLOSEST
+                    : facesPlate ? (int)swMateAlign_e.swMateAlignANTI_ALIGNED : (int)swMateAlign_e.swMateAlignALIGNED;
+                int mateErr = 0;
+                object coincident = picked ? asm.AddMate5((int)swMateType_e.swMateCOINCIDENT, align, false, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, out mateErr) : null;
+                if (coincident == null) throw new InvalidOperationException("SolidWorks refused the coincident mate (" + (picked ? "error " + mateErr : "could not select the faces") + ")");
+                report.Lines.Add("MATED   coincident: " + child.Name2 + " on " + target.Text + (faceObj == null ? "" : "'s face"));
+
+                model.ClearSelection2(true);
+                picked = ((IEntity)edgeObj).Select4(false, data) & ((IEntity)seatEdge).Select4(true, data);
+                object concentric = picked ? asm.AddMate5((int)swMateType_e.swMateCONCENTRIC, (int)swMateAlign_e.swMateAlignCLOSEST, false, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, out mateErr) : null;
+                if (concentric == null) throw new InvalidOperationException("SolidWorks refused the concentric mate (" + (picked ? "error " + mateErr : "could not select the edges") + ")");
+                report.Lines.Add("MATED   concentric: " + child.Name2 + " with " + target.Text);
+                model.ClearSelection2(true);
+                model.EditRebuild3();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Write("MateStack: " + ex);
+                report.Lines.Add("NOTE    Placed on the selected edge but not mated: " + ex.Message);
+                try { model.ClearSelection2(true); } catch (Exception) { }
+                return false;
+            }
+        }
+
+        private static double Dot(double[] a, int offset, double[] b)
+        {
+            return a[offset] * b[0] + a[offset + 1] * b[1] + a[offset + 2] * b[2];
         }
 
         /// <summary>
@@ -338,19 +559,24 @@ namespace FsbSolidWorksAddin
         /// Returns the path of a loaded .sldprt for this part, adding the titles it opened to <paramref name="opened"/>.
         /// Reuses a document that is already open (including one with the same file name from another folder, since
         /// SolidWorks cannot hold two documents with one name), then an existing file, and only then imports the STEP.
+        /// An existing file older than its library STEP (the library was updated since) is imported again over it.
         /// </summary>
-        private string OpenOrImport(string stepPath, string sldprt, List<string> opened)
+        private string OpenOrImport(string stepPath, string sldprt, List<string> opened, InsertReport report)
         {
             string fileName = Path.GetFileName(sldprt);
             foreach (IModelDoc2 d in OpenDocuments())
             {
                 string path = d.GetPathName();
-                if (!string.IsNullOrEmpty(path) && string.Equals(Path.GetFileName(path), fileName, StringComparison.OrdinalIgnoreCase))
-                    return path; // already loaded (maybe as a component): use it as is
+                if (string.IsNullOrEmpty(path) || !string.Equals(Path.GetFileName(path), fileName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (File.Exists(path) && File.GetLastWriteTimeUtc(stepPath) > File.GetLastWriteTimeUtc(path))
+                    report.Lines.Add("NOTE    " + fileName + " is open in SolidWorks, so its older import is used. Close the documents that use it and insert again for the updated library part.");
+                return path; // already loaded (maybe as a component): use it as is
             }
 
             int errors = 0, warnings = 0;
-            if (File.Exists(sldprt))
+            bool stale = File.Exists(sldprt) && File.GetLastWriteTimeUtc(stepPath) > File.GetLastWriteTimeUtc(sldprt);
+            if (stale) report.Lines.Add("REIMPORT " + fileName + ": the library file is newer than this import");
+            if (File.Exists(sldprt) && !stale)
             {
                 var existing = swApp.OpenDoc6(sldprt, (int)swDocumentTypes_e.swDocPART, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref errors, ref warnings);
                 if (existing == null) throw new InvalidOperationException("could not open " + sldprt + " (error " + errors + ")");

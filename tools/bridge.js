@@ -24,7 +24,10 @@ window.fsbExport=function(){
   if(!m){ return {error:"The stack is not ready yet."}; }
   if(!STEPIDX){ return {error:"The STEP catalogue (step/index.json) has not loaded yet. Check the internet connection and try again."}; }
   var jc=jcOn(), i=m.i, cat=jc?"jc":"std", key=m.rivet?"rivet":state.head, H=HEADS[key];
-  var out={title:m.title,noun:m.noun,jc:jc,material:jc?JCNAME[state.jcMat]:"",warnings:m.warnings.slice(),parts:[],missing:[]};
+  /* seat: the top surface of the first plate (the add-in mates the part sitting on it to an edge picked in SolidWorks) */
+  var plates=(m.eff||[]).filter(function(r){ return r.t==="plate"||r.t==="tapped"; });
+  var out={title:m.title,noun:m.noun,jc:jc,material:jc?JCNAME[state.jcMat]:"",warnings:m.warnings.slice(),parts:[],missing:[],
+    seat:plates.length?Math.min.apply(null,plates.map(function(r){ return r.y; })):null};
   var size=m.rivet?m.key:SZ[i], name=H.card+" "+m.title, ls=((STEPIDX[cat]||{})[key]||{})[size], jr=jc?jcPart("bolt"):N;
   if(m.rod){ out.missing.push(name+": threaded rod is cut to length, and the library only holds the 1000 mm stock bar"); }
   else if(!m.rivet&&Math.abs(m.p-PITCH[i][0])>1e-9){ out.missing.push(name+": the STEP library has coarse-pitch screws only"); }
@@ -148,11 +151,12 @@ function fsbFindRun(q,cat){
     +'<input type="search" id="fsbQ" placeholder="e.g. M8x25 allen, M10 nyloc, washer M6" aria-label="Find a part in the library" autocomplete="off">'
     +'<div class="chips" id="fsbCats" role="group" aria-label="Show">'+[["all","All"],["bolts","Screws & bolts"],["nuts","Nuts"],["washers","Washers"]].map(function(c){
       return '<button type="button" class="chip" data-c="'+c[0]+'" aria-pressed="'+(c[0]==="all")+'">'+c[1]+'</button>'; }).join("")+'</div>'
+    +'<label class="fsbPl"><input type="checkbox" id="fsbPlace"> Place with the mouse (as Insert Component does)</label>'
     +'<p class="hint" id="fsbCount"></p><div id="fsbRes"></div>';
   $("catStep").parentNode.insertBefore(box,$("catStep"));
   var st=document.createElement("style");
   st.textContent="#fsbQ{width:100%;box-sizing:border-box;font:inherit;padding:9px 11px;border-radius:10px;border:1px solid var(--line);background:var(--fill);color:var(--ink);margin:6px 0 8px}"
-    +"#fsbCats{margin-bottom:6px}"
+    +"#fsbCats{margin-bottom:6px}.fsbPl{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin:2px 0 4px}"
     +".fsbR{display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line)}.fsbR span{flex:1;min-width:0}"
     +".fsbR b{display:block;font-size:13px}.fsbR small{color:var(--muted);font-size:11px}"
     +".fsbR button{font:inherit;font-size:12px;font-weight:600;padding:6px 12px;border-radius:8px;border:0;background:var(--accent);color:#fff;cursor:pointer}";
@@ -169,7 +173,10 @@ function fsbFindRun(q,cat){
   $("fsbCats").addEventListener("click",function(e){ var b=e.target.closest("[data-c]"); if(!b){ return; } fsbFindCat=b.dataset.c;
     Array.prototype.forEach.call(this.children,function(c){ c.setAttribute("aria-pressed",c===b); }); run(); });
   $("fsbRes").addEventListener("click",function(e){ var b=e.target.closest("button[data-i]"); if(!b){ return; } var r=shown[+b.dataset.i];
-    try{ chrome.webview.postMessage({type:"fsb-insert-part",path:r.path,file:r.file,name:r.name}); }catch(err){} });
+    try{ chrome.webview.postMessage({type:"fsb-insert-part",path:r.path,file:r.file,name:r.name,place:$("fsbPlace").checked}); }catch(err){} });
+  /* on by default (the user asked for it); the choice is remembered */
+  try{ $("fsbPlace").checked=localStorage.getItem("fsb-place")!=="0"; }catch(e){ $("fsbPlace").checked=true; }
+  $("fsbPlace").addEventListener("change",function(){ try{ localStorage.setItem("fsb-place",this.checked?"1":"0"); }catch(e){} });
   window.fsbFind=function(q,cat){ $("fsbQ").value=q; fsbFindCat=cat||"all"; run(); return shown; };
   fsbFindRefresh=run;
   run();

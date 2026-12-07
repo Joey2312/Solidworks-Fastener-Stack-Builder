@@ -108,6 +108,13 @@ FsbSolidWorksAddin\
    bolts, Nuts or Washers. **Insert** adds just that one part (no sub-assembly) at the origin of the active assembly,
    saved as `<name>.sldprt` in the assembly's `Fasteners\` folder and named like the page's Download STEP
    ("M8x25.Allen bolt socket cap-B4A0108025"). With no assembly open, the part opens on its own.
+   **Place with the mouse** (on by default, remembered) opens SolidWorks' own Insert Component instead, with the part
+   open: it follows the pointer and lands where you click, as Insert > Component does.
+10. **Mate to a hole.** Select one circular edge in the assembly (a hole's edge on the plate surface), then press
+   Insert into assembly. The stack is placed on that edge and mated there: the part sitting on the top plate (the
+   washer under the head, else the head) gets a Coincident mate with the plate face and a Concentric mate between its
+   round edge and the selected edge. The page exports the top plate's height as `seat` for this. With nothing
+   selected the stack goes to the origin as before; if a mate is refused it stays placed and the output says why.
 
 ## 3. Build
 

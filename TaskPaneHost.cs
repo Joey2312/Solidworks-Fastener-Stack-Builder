@@ -33,6 +33,8 @@ namespace FsbSolidWorksAddin
     {
         public bool NoAssembly;                                  // no parent assembly: the sub-assembly was left open on its own
         public string SubAssembly;                               // full path of the saved .SLDASM, null when it failed
+        public bool AtEdge, Mated;                               // placed on the circular edge selected in the assembly; mated there
+        public bool Placing;                                     // Insert Component is waiting for the user to place the part
         public readonly List<string> Lines = new List<string>(); // per-step success or failure lines
     }
 
@@ -43,8 +45,8 @@ namespace FsbSolidWorksAddin
         PartInfo ReadActivePart();
         string ActiveAssemblyTitle();
         string PlanSubAssembly(string assemblyTitle, string name, out string subPath);
-        InsertReport InsertStack(string assemblyTitle, string name, IList<StackPart> parts, IDictionary<string, string> localSteps);
-        InsertReport InsertPart(string assemblyTitle, string title, string stepPath);
+        InsertReport InsertStack(string assemblyTitle, string name, IList<StackPart> parts, IDictionary<string, string> localSteps, double? seat);
+        InsertReport InsertPart(string assemblyTitle, string title, string stepPath, bool place);
     }
 
     [ComVisible(true)]
@@ -197,7 +199,7 @@ namespace FsbSolidWorksAddin
                 core.NavigationCompleted += (s, e) =>
                 {
                     Log.Write("web: navigation completed " + e.IsSuccess + " " + e.WebErrorStatus);
-                    if (e.IsSuccess) SetStatus("Build the stack above, name the sub-assembly, then press Insert into assembly.", false);
+                    if (e.IsSuccess) SetStatus("Build the stack above, name the sub-assembly, then press Insert into assembly. To mate it into a hole, first select the hole's circular edge in the assembly.", false);
                     else SetStatus("The page did not load (" + e.WebErrorStatus + ").", true);
                 };
                 core.Navigate("https://" + Host + "/index.html");
@@ -288,7 +290,7 @@ namespace FsbSolidWorksAddin
                 if (msg != null && msg.TryGetValue("type", out v) && (v as string) == "fsb-insert-part")
                 {
                     InsertPart(msg.TryGetValue("path", out v) ? v as string : null, msg.TryGetValue("file", out v) ? v as string : null,
-                        msg.TryGetValue("name", out v) ? v as string : null);
+                        msg.TryGetValue("name", out v) ? v as string : null, msg.TryGetValue("place", out v) && v is bool && (bool)v);
                     return;
                 }
                 if (msg == null || !msg.TryGetValue("type", out v) || (v as string) != "fsb-state") return;
@@ -408,12 +410,14 @@ namespace FsbSolidWorksAddin
                 }
 
                 SetStatus("Building " + name + " in SolidWorks...", false);
-                InsertReport report = bridge.InsertStack(parent, name, stack.Parts, local);
+                InsertReport report = bridge.InsertStack(parent, name, stack.Parts, local, stack.Seat);
                 ShowOutput(report.Lines.Concat(notes));
                 bool failed = report.SubAssembly == null || report.Lines.Any(l => l.StartsWith("FAILED", StringComparison.Ordinal));
                 if (failed) SetStatus("The sub-assembly was not completed. See the output below and " + Log.LogPath + ".", true);
                 else if (report.NoAssembly) SetStatus("No assembly was active, so " + name + " was saved and opened on its own: " + report.SubAssembly, false);
-                else SetStatus(name + " was inserted at the origin of " + parent + ". Mate it into place.", false);
+                else if (report.Mated) SetStatus(name + " was inserted and mated to the selected edge in " + parent + ".", false);
+                else if (report.AtEdge) SetStatus(name + " was placed on the selected edge in " + parent + " but not mated: see the output below.", true);
+                else SetStatus(name + " was inserted at the origin of " + parent + ". Mate it into place, or select a hole's circular edge first next time.", false);
                 if (!failed) nameEdited = false; // next stack gets a fresh suggestion
             }
             catch (Exception ex)
@@ -432,7 +436,7 @@ namespace FsbSolidWorksAddin
         /// The Search tab's Insert: one library file (path below step/, checked by SiteFiles) added on its own to the
         /// assembly that is active now, named like the page's download ("M8x25.Allen bolt (socket cap)").
         /// </summary>
-        private void InsertPart(string path, string file, string name)
+        private void InsertPart(string path, string file, string name, bool place)
         {
             if (busy) return;
             if (bridge == null) { SetStatus("SolidWorks is not connected.", true); return; }
@@ -446,11 +450,12 @@ namespace FsbSolidWorksAddin
                 string label = string.IsNullOrEmpty(name) ? title : name;
                 string parent = bridge.ActiveAssemblyTitle();
                 SetStatus("Inserting " + label + " in SolidWorks...", false);
-                InsertReport report = bridge.InsertPart(parent, title, step);
+                InsertReport report = bridge.InsertPart(parent, title, step, place);
                 ShowOutput(report.Lines);
                 if (report.SubAssembly == null || report.Lines.Any(l => l.StartsWith("FAILED", StringComparison.Ordinal)))
                     SetStatus(label + " was not inserted. See the output below and " + Log.LogPath + ".", true);
                 else if (report.NoAssembly) SetStatus("No assembly was active, so " + label + " was opened on its own: " + report.SubAssembly, false);
+                else if (report.Placing) SetStatus("Move the pointer into " + parent + " and click to place " + label + " (Insert Component). If it is not on the pointer, pick it under Open documents.", false);
                 else SetStatus(label + " was inserted at the origin of " + parent + ". Mate it into place.", false);
             }
             catch (Exception ex)
