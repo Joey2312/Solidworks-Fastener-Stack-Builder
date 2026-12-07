@@ -73,8 +73,11 @@ FsbSolidWorksAddin\
    - the sub-assembly is saved as `<name>.SLDASM`, added to the active assembly at its origin, and its window is closed.
      Mate it into place.
 
-   Files go to `<assembly folder>\Fasteners\` when the assembly is saved, otherwise to
-   `%LOCALAPPDATA%\FsbSolidWorksAddin\parts\sw<major>\`. With no assembly open, the sub-assembly is saved and left open.
+   Files go to `<assembly folder>\Fasteners\`, so an unsaved assembly is refused until it is saved (with no assembly
+   open at all they go to `%LOCALAPPDATA%\FsbSolidWorksAddin\parts\sw<major>\` and the sub-assembly is left open).
+   Beside each `<name>.SLDASM` is `<name>.stack.txt`, the stack it holds: every part with its place and the thickness
+   of each plate. A name already in the folder is accepted only for the same stack, and that saved sub-assembly is
+   inserted again; a different stack (another length, part or plate thickness) is refused: choose another name.
 5. **Get Part Info** (the v1 feature) shows the active part's file name, feature count, material and feature names.
 6. **Real threads.** The website's bolt files have a smooth full-diameter shank. The add-in ships the same bolts with
    a modelled helical thread instead, built by the fastener-cad pipeline
@@ -110,8 +113,9 @@ FsbSolidWorksAddin\
    ("M8x25.Allen bolt socket cap-B4A0108025"). With no assembly open, the part opens on its own.
    **Place with the mouse** (on by default, remembered) opens SolidWorks' own Insert Component instead, with the part
    open: it follows the pointer and lands where you click, as Insert > Component does.
-10. **Mate to a hole.** Select one circular edge in the assembly (a hole's edge on the plate surface), then press
-   Insert into assembly. The stack is placed on that edge and mated there: the part sitting on the top plate (the
+10. **Mate to a hole.** Select one or more circular edges in the assembly (holes' edges on the plate surface, Ctrl+click
+   for several), then press Insert into assembly. Each edge gets its own copy of the sub-assembly, placed on that edge
+   and mated there: the part sitting on the top plate (the
    washer under the head, else the head) gets a Coincident mate with the plate face and a Concentric mate between its
    round edge and the selected edge. The page exports the top plate's height as `seat` for this. With nothing
    selected the stack goes to the origin as before; if a mate is refused it stays placed and the output says why.
@@ -175,7 +179,9 @@ The registration writes:
 | Build a stack | Change plates, add washers and nuts on the page. The name box follows the stack (for example "M8 x 30 hex bolt stack") until you type your own name. |
 | Bad names | An empty name, `a:b`, `CON`, or the name of an existing sub-assembly is refused with a message; nothing is built. |
 | Insert into assembly | With an assembly open (saved), type a name and press Insert (or Enter in the name box). A sub-assembly with that name appears in the FeatureManager tree at the origin, holding the bolt, washers and nuts in stack order; `Fasteners\<name>.SLDASM` and the `.sldprt` files are beside the assembly. The output lists every part and any skipped one with the reason. |
-| Unsaved assembly | The files go to `%LOCALAPPDATA%\FsbSolidWorksAddin\parts\sw<major>\` and the output says so. |
+| Unsaved assembly | Refused: "Save <assembly> first". Nothing is written. |
+| Same name again | The same stack: the saved sub-assembly is inserted again. A different stack (or plate thickness): refused. |
+| Several hole edges | Ctrl+select 3 hole edges, press Insert: 3 copies, each mated to its edge. |
 | No assembly open | The sub-assembly is saved and opened on its own. |
 | Directional parts | A flange nut above the plates is turned over (flange towards the plate); one below is not. |
 | No STEP | A fine-pitch bolt, a custom length or threaded rod is listed as skipped; the other parts are still inserted. |

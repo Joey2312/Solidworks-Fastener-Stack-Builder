@@ -93,22 +93,35 @@ namespace FsbSolidWorksAddin
         }
 
         /// <summary>
-        /// Where the sub-assembly would be saved, or the reason it cannot be: an existing file or an open document with
-        /// that name is never overwritten. A saved parent assembly gets a Fasteners folder beside it; otherwise a cache
-        /// folder per SolidWorks major revision, so a file saved by a newer SolidWorks is never opened by an older one.
+        /// Where the sub-assembly would be saved, or the reason it cannot be. The files go in a Fasteners folder beside the
+        /// assembly, so an unsaved assembly is refused until it is saved; with no assembly open at all, a cache folder per
+        /// SolidWorks major revision is used (a file saved by a newer SolidWorks is never opened by an older one).
+        /// An existing sub-assembly of that name is reused (<paramref name="reuse"/>) only when its stack file records the
+        /// same stack (parts, places and plate thicknesses); otherwise, as an open assembly of that name, it is refused.
         /// </summary>
-        public string PlanSubAssembly(string assemblyTitle, string name, out string subPath)
+        public string PlanSubAssembly(string assemblyTitle, string name, string signature, out string subPath, out bool reuse)
         {
-            subPath = null;
+            subPath = null; reuse = false;
             try
             {
                 IModelDoc2 parent = assemblyTitle == null ? null : FindOpenDocument(assemblyTitle);
                 string parentPath = parent == null ? null : parent.GetPathName();
+                if (parent != null && string.IsNullOrEmpty(parentPath))
+                    return "Save " + parent.GetTitle() + " first: the stack's files are saved in a Fasteners folder beside it.";
                 string folder = !string.IsNullOrEmpty(parentPath)
                     ? Path.Combine(Path.GetDirectoryName(parentPath), "Fasteners")
                     : Path.Combine(SiteFiles.CacheRoot, "parts", "sw" + major);
                 subPath = Path.Combine(folder, name + ".SLDASM");
-                if (File.Exists(subPath)) return "A sub-assembly called \"" + name + "\" already exists in " + folder + ". Choose another name.";
+                if (File.Exists(subPath))
+                {
+                    string recorded, seatName;
+                    if (!StackExport.ReadStackFile(subPath, out recorded, out seatName))
+                        return "A sub-assembly called \"" + name + "\" already exists in " + folder + " without a record of its stack, so it cannot be checked. Choose another name.";
+                    if (recorded != signature)
+                        return "A sub-assembly called \"" + name + "\" already exists in " + folder + " with a different stack (parts, lengths or plate thicknesses). Choose another name.";
+                    reuse = true;   // the same stack: insert the existing sub-assembly again
+                    return null;
+                }
                 foreach (IModelDoc2 d in OpenDocuments())
                 {
                     if (d.GetType() == (int)swDocumentTypes_e.swDocASSEMBLY
@@ -133,102 +146,129 @@ namespace FsbSolidWorksAddin
         /// 3. the sub-assembly is added to the parent at the parent's origin and its window is closed.
         /// With no parent assembly open, the sub-assembly stays open instead. Runs on the UI thread.
         /// </summary>
-        public InsertReport InsertStack(string assemblyTitle, string name, IList<StackPart> parts, IDictionary<string, string> localSteps, double? seat)
+        public InsertReport InsertStack(string assemblyTitle, string name, IList<StackPart> parts, IDictionary<string, string> localSteps, double? seat, string signature)
         {
             var report = new InsertReport();
             var opened = new List<string>(); // titles of documents this call opened and must close
             MathUtility math = null;
             try
             {
-                string subPath;
-                string problem = PlanSubAssembly(assemblyTitle, name, out subPath);
+                string subPath; bool reuse;
+                string problem = PlanSubAssembly(assemblyTitle, name, signature, out subPath, out reuse);
                 if (problem != null) { report.Lines.Add("FAILED  " + problem); return report; }
                 IModelDoc2 parent = assemblyTitle == null ? null : FindOpenDocument(assemblyTitle);
                 if (assemblyTitle != null && parent == null)
                     report.Lines.Add("NOTE    The assembly " + assemblyTitle + " was closed before the insert; the sub-assembly is created on its own.");
                 math = (MathUtility)(object)swApp.GetMathUtility();
-                // A circular edge selected in the assembly is read now: opening and saving documents below drops the selection.
+                // The circular edges selected in the assembly are read now: opening and saving documents below drops the selection.
                 double seatFileZ = 0; bool seatFaces = true;
                 int seatIndex = seat == null ? -1 : StackExport.SeatPart(parts, seat.Value, out seatFileZ, out seatFaces);
-                MateTarget target = parent == null ? null : CaptureTarget(parent, math, report);
-                if (target != null && seatIndex < 0)
+                List<MateTarget> targets = parent == null ? new List<MateTarget>() : CaptureTargets(parent, math, report);
+                if (targets.Count > 0 && seatIndex < 0)
                 {
-                    report.Lines.Add("NOTE    No part of this stack sits on a plate (" + (seat == null ? "the stack has no plate" : "nothing ends at the top plate") + "), so it is not mated to the selected edge.");
-                    target = null;
+                    report.Lines.Add("NOTE    No part of this stack sits on a plate (" + (seat == null ? "the stack has no plate" : "nothing ends at the top plate") + "), so it is not mated to the selected edges.");
+                    targets.Clear();
                 }
                 string seatName = null;
-                string folder = Path.GetDirectoryName(subPath);
-                Directory.CreateDirectory(folder);
-                if (parent != null && string.IsNullOrEmpty(parent.GetPathName()))
-                    report.Lines.Add("NOTE    The assembly is not saved yet, so the files go to " + folder + ".");
 
-                string template = swApp.GetUserPreferenceStringValue((int)swUserPreferenceStringValue_e.swDefaultTemplateAssembly);
-                if (string.IsNullOrEmpty(template) || !File.Exists(template))
-                    throw new InvalidOperationException("No default assembly template is set (Tools > Options > System Options > Default Templates)"
-                        + (string.IsNullOrEmpty(template) ? "." : ": " + template + " does not exist."));
-
-                // 1. One .sldprt per library file (two washers = one import, two components).
-                // Named as the page names the download ("M6x35.Allen bolt partly threaded-B6A0206035"); if two different
-                // files of one stack would get the same name, or the name is unusable, the library path names it instead.
-                var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                var titles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (StackPart p in parts)
+                if (reuse)
                 {
-                    if (files.ContainsKey(p.Path)) continue;
-                    string title = SubAssemblyName.FileName(p.File);
-                    if (title == null || !titles.Add(title)) { title = SiteFiles.LocalTitle(p.Path); titles.Add(title); }
-                    files[p.Path] = OpenOrImport(localSteps[p.Path], Path.Combine(folder, title + ".sldprt"), opened, report);
+                    // The same stack was built under this name before: insert that sub-assembly again instead of a new one.
+                    string recorded;
+                    StackExport.ReadStackFile(subPath, out recorded, out seatName);
+                    report.SubAssembly = subPath;
+                    report.Reused = true;
+                    report.Lines.Add("REUSED  " + subPath + " (the same stack)");
+                    if (parent == null)
+                    {
+                        int openErrors = 0, openWarnings = 0;
+                        var doc = swApp.OpenDoc6(subPath, (int)swDocumentTypes_e.swDocASSEMBLY, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref openErrors, ref openWarnings) as IModelDoc2;
+                        if (doc != null) doc.ViewZoomtofit2();
+                        report.NoAssembly = true;
+                        return report;
+                    }
+                }
+                else
+                {
+                    string folder = Path.GetDirectoryName(subPath);
+                    Directory.CreateDirectory(folder);
+
+                    string template = swApp.GetUserPreferenceStringValue((int)swUserPreferenceStringValue_e.swDefaultTemplateAssembly);
+                    if (string.IsNullOrEmpty(template) || !File.Exists(template))
+                        throw new InvalidOperationException("No default assembly template is set (Tools > Options > System Options > Default Templates)"
+                            + (string.IsNullOrEmpty(template) ? "." : ": " + template + " does not exist."));
+
+                    // 1. One .sldprt per library file (two washers = one import, two components).
+                    // Named as the page names the download ("M6x35.Allen bolt partly threaded-B6A0206035"); if two different
+                    // files of one stack would get the same name, or the name is unusable, the library path names it instead.
+                    var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    var titles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (StackPart p in parts)
+                    {
+                        if (files.ContainsKey(p.Path)) continue;
+                        string title = SubAssemblyName.FileName(p.File);
+                        if (title == null || !titles.Add(title)) { title = SiteFiles.LocalTitle(p.Path); titles.Add(title); }
+                        files[p.Path] = OpenOrImport(localSteps[p.Path], Path.Combine(folder, title + ".sldprt"), opened, report);
+                    }
+
+                    // 2. The sub-assembly. NewDocument makes it the active document, which AddComponent5 works on.
+                    var sub = swApp.NewDocument(template, 0, 0, 0) as IModelDoc2;
+                    if (sub == null) throw new InvalidOperationException("SolidWorks could not create an assembly from " + template);
+                    opened.Add(sub.GetTitle());
+                    var subAsm = (IAssemblyDoc)sub;
+                    for (int i = 0; i < parts.Count; i++)
+                    {
+                        StackPart p = parts[i];
+                        Component2 comp = subAsm.AddComponent5(files[p.Path], (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
+                        if (comp == null) throw new InvalidOperationException("AddComponent5 returned no component for " + p.Name);
+                        Place(sub, subAsm, comp, math, StackExport.Transform(p));
+                        if (i == seatIndex) seatName = comp.Name2;
+                        report.Lines.Add("OK      " + p.Name + " at " + Math.Round(p.Z, 2).ToString(System.Globalization.CultureInfo.InvariantCulture) + " mm" + (p.Flip ? " (turned over)" : ""));
+                    }
+                    sub.EditRebuild3();
+                    int saveErrors = 0, saveWarnings = 0;
+                    bool saved = sub.Extension.SaveAs(subPath, (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
+                        (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, ref saveErrors, ref saveWarnings);
+                    if (!saved) throw new InvalidOperationException("SaveAs " + subPath + " failed (error " + saveErrors + ")");
+                    opened[opened.Count - 1] = sub.GetTitle(); // SaveAs renamed the window
+                    report.SubAssembly = subPath;
+                    report.Lines.Add("SAVED   " + subPath);
+                    StackExport.WriteStackFile(subPath, signature, seatName);   // lets the name be reused for this same stack
+
+                    if (parent == null)
+                    {
+                        opened.RemoveAt(opened.Count - 1); // keep the new sub-assembly open: there is no assembly to put it in
+                        report.NoAssembly = true;
+                        sub.ViewZoomtofit2();
+                        return report;
+                    }
                 }
 
-                // 2. The sub-assembly. NewDocument makes it the active document, which AddComponent5 works on.
-                var sub = swApp.NewDocument(template, 0, 0, 0) as IModelDoc2;
-                if (sub == null) throw new InvalidOperationException("SolidWorks could not create an assembly from " + template);
-                opened.Add(sub.GetTitle());
-                var subAsm = (IAssemblyDoc)sub;
-                for (int i = 0; i < parts.Count; i++)
-                {
-                    StackPart p = parts[i];
-                    Component2 comp = subAsm.AddComponent5(files[p.Path], (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
-                    if (comp == null) throw new InvalidOperationException("AddComponent5 returned no component for " + p.Name);
-                    Place(sub, subAsm, comp, math, StackExport.Transform(p));
-                    if (i == seatIndex) seatName = comp.Name2;
-                    report.Lines.Add("OK      " + p.Name + " at " + Math.Round(p.Z, 2).ToString(System.Globalization.CultureInfo.InvariantCulture) + " mm" + (p.Flip ? " (turned over)" : ""));
-                }
-                sub.EditRebuild3();
-                int saveErrors = 0, saveWarnings = 0;
-                bool saved = sub.Extension.SaveAs(subPath, (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
-                    (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, ref saveErrors, ref saveWarnings);
-                if (!saved) throw new InvalidOperationException("SaveAs " + subPath + " failed (error " + saveErrors + ")");
-                opened[opened.Count - 1] = sub.GetTitle(); // SaveAs renamed the window
-                report.SubAssembly = subPath;
-                report.Lines.Add("SAVED   " + subPath);
-
-                if (parent == null)
-                {
-                    opened.RemoveAt(opened.Count - 1); // keep the new sub-assembly open: there is no assembly to put it in
-                    report.NoAssembly = true;
-                    sub.ViewZoomtofit2();
-                    return report;
-                }
-
-                // 3. Into the parent: on the selected edge and mated there, else at its origin for the user to mate.
+                // 3. Into the parent: one copy per selected edge, placed and mated there; with no edge, one copy at its origin.
                 int activateErrors = 0;
                 var parentModel = swApp.ActivateDoc3(parent.GetTitle(), false, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref activateErrors) as IModelDoc2;
                 var parentAsm = parentModel as IAssemblyDoc;
                 if (parentAsm == null) throw new InvalidOperationException("could not activate the assembly " + assemblyTitle + " (error " + activateErrors + ")");
-                Component2 subComp = parentAsm.AddComponent5(subPath, (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
-                if (subComp == null) throw new InvalidOperationException("AddComponent5 could not add " + subPath + " to " + assemblyTitle);
-                if (target != null)
+                if (targets.Count > 0 && seatName == null)
+                    report.Lines.Add("NOTE    " + Path.GetFileName(StackExport.StackFile(subPath)) + " does not name the part on the plate, so the copies are placed on the edges but not mated.");
+                for (int k = 0; k < Math.Max(1, targets.Count); k++)
                 {
-                    Place(parentModel, parentAsm, subComp, math, StackExport.PlaceAt(target.Centre, target.Down, seat.Value));
-                    report.AtEdge = true;
-                    report.Lines.Add("ADDED   " + subComp.Name2 + " to " + assemblyTitle + " on the selected edge");
-                    report.Mated = MateStack(parentModel, parentAsm, subComp, seatName, seatFileZ, seatFaces, target, report);
-                }
-                else
-                {
-                    Place(parentModel, parentAsm, subComp, math, new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 });
-                    report.Lines.Add("ADDED   " + subComp.Name2 + " to " + assemblyTitle + " at its origin");
+                    MateTarget target = k < targets.Count ? targets[k] : null;
+                    Component2 subComp = parentAsm.AddComponent5(subPath, (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
+                    if (subComp == null) throw new InvalidOperationException("AddComponent5 could not add " + subPath + " to " + assemblyTitle);
+                    report.Copies++;
+                    if (target != null)
+                    {
+                        Place(parentModel, parentAsm, subComp, math, StackExport.PlaceAt(target.Centre, target.Down, seat.Value));
+                        report.AtEdge++;
+                        report.Lines.Add("ADDED   " + subComp.Name2 + " to " + assemblyTitle + " on " + target.Text);
+                        if (seatName != null && MateStack(parentModel, parentAsm, subComp, seatName, seatFileZ, seatFaces, target, report)) report.Mated++;
+                    }
+                    else
+                    {
+                        Place(parentModel, parentAsm, subComp, math, new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 });
+                        report.Lines.Add("ADDED   " + subComp.Name2 + " to " + assemblyTitle + " at its origin");
+                    }
                 }
                 parentModel.GraphicsRedraw2();
             }
@@ -264,6 +304,11 @@ namespace FsbSolidWorksAddin
             {
                 IModelDoc2 parent = assemblyTitle == null ? null : FindOpenDocument(assemblyTitle);
                 string parentPath = parent == null ? null : parent.GetPathName();
+                if (parent != null && string.IsNullOrEmpty(parentPath))
+                {
+                    report.Lines.Add("FAILED  Save " + parent.GetTitle() + " first: the part is saved in a Fasteners folder beside it.");
+                    return report;
+                }
                 string folder = !string.IsNullOrEmpty(parentPath)
                     ? Path.Combine(Path.GetDirectoryName(parentPath), "Fasteners")
                     : Path.Combine(SiteFiles.CacheRoot, "parts", "sw" + major);
@@ -330,31 +375,53 @@ namespace FsbSolidWorksAddin
         }
 
         /// <summary>
-        /// Reads the one selected circular edge of the assembly, or returns null (no selection: insert at the origin as
-        /// before; anything else: a NOTE says why it was not used).
+        /// Reads every selected circular edge of the assembly, one target each (each gets its own copy of the stack). No
+        /// selection: an empty list, so one copy goes to the origin as before. Anything else selected is skipped with a NOTE.
         /// </summary>
-        private MateTarget CaptureTarget(IModelDoc2 asm, MathUtility math, InsertReport report)
+        private List<MateTarget> CaptureTargets(IModelDoc2 asm, MathUtility math, InsertReport report)
+        {
+            var targets = new List<MateTarget>();
+            ISelectionMgr sm;
+            int count;
+            try
+            {
+                sm = (ISelectionMgr)(object)asm.SelectionManager;
+                count = sm.GetSelectedObjectCount2(-1);
+            }
+            catch (Exception ex)
+            {
+                Log.Write("CaptureTargets: " + ex);
+                report.Lines.Add("NOTE    Could not read the selection (" + ex.Message + "), so the stack goes to the origin.");
+                return targets;
+            }
+            for (int i = 1; i <= count; i++)
+            {
+                MateTarget t = CaptureTarget(asm, sm, i, math, report);
+                if (t != null) targets.Add(t);
+            }
+            return targets;
+        }
+
+        /// <summary>Selected item <paramref name="i"/> as a target, or null with a NOTE when it is not a usable circular edge.</summary>
+        private MateTarget CaptureTarget(IModelDoc2 asm, ISelectionMgr sm, int i, MathUtility math, InsertReport report)
         {
             try
             {
-                var sm = (ISelectionMgr)(object)asm.SelectionManager;
-                int count = sm.GetSelectedObjectCount2(-1);
-                if (count == 0) return null;
-                var edge = count == 1 && sm.GetSelectedObjectType3(1, -1) == (int)swSelectType_e.swSelEDGES ? (object)sm.GetSelectedObject6(1, -1) as IEdge : null;
+                var edge = sm.GetSelectedObjectType3(i, -1) == (int)swSelectType_e.swSelEDGES ? (object)sm.GetSelectedObject6(i, -1) as IEdge : null;
                 var curve = edge == null ? null : (object)edge.GetCurve() as ICurve;
                 if (curve == null || !curve.IsCircle())
                 {
-                    report.Lines.Add("NOTE    The selection in the assembly is not one circular edge, so the stack goes to the origin.");
+                    report.Lines.Add("NOTE    Selected item " + i + " is not a circular edge, so it gets no copy.");
                     return null;
                 }
                 double[] centre, into; IFace2 planar;
                 if (!EdgeSeat(edge, out centre, out into, out planar))
                 {
-                    report.Lines.Add("NOTE    Could not tell which side of the selected edge is material, so the stack goes to the origin.");
+                    report.Lines.Add("NOTE    Could not tell which side of selected edge " + i + " is material, so it gets no copy.");
                     return null;
                 }
                 // The edge's geometry is in its part's own space: move it into the assembly with the component's transform.
-                var comp = (object)sm.GetSelectedObjectsComponent4(1, -1) as IComponent2;
+                var comp = (object)sm.GetSelectedObjectsComponent4(i, -1) as IComponent2;
                 MathTransform xf = comp == null ? null : (comp.GetTotalTransform(false) as MathTransform ?? comp.Transform2);
                 if (xf != null)
                 {
@@ -373,8 +440,8 @@ namespace FsbSolidWorksAddin
             }
             catch (Exception ex)
             {
-                Log.Write("CaptureTarget: " + ex);
-                report.Lines.Add("NOTE    Could not read the selected edge (" + ex.Message + "), so the stack goes to the origin.");
+                Log.Write("CaptureTarget " + i + ": " + ex);
+                report.Lines.Add("NOTE    Could not read selected edge " + i + " (" + ex.Message + "), so it gets no copy.");
                 return null;
             }
         }

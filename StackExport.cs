@@ -29,6 +29,7 @@ namespace FsbSolidWorksAddin
         public readonly List<StackPart> Parts = new List<StackPart>();
         public readonly List<string> Missing = new List<string>();
         public readonly List<string> Warnings = new List<string>();
+        public readonly List<string> Plates = new List<string>();   // what the stack fastens, top down: "plate 10", "tapped 12"
 
         /// <summary>
         /// Parses the JSON that ExecuteScriptAsync returns for JSON.stringify(fsbExport()). That result is itself a JSON
@@ -47,6 +48,7 @@ namespace FsbSolidWorksAddin
             x.Noun = Str(root, "noun");
             x.Material = Str(root, "material");
             if (root.TryGetValue("seat", out v) && v != null) x.Seat = Convert.ToDouble(v, CultureInfo.InvariantCulture);
+            x.Plates.AddRange(List(root, "plates").Select(o => Convert.ToString(o, CultureInfo.InvariantCulture)));
             x.Missing.AddRange(List(root, "missing").Select(o => Convert.ToString(o, CultureInfo.InvariantCulture)));
             x.Warnings.AddRange(List(root, "warnings").Select(o => Convert.ToString(o, CultureInfo.InvariantCulture)));
             foreach (var p in List(root, "parts").OfType<Dictionary<string, object>>())
@@ -76,6 +78,42 @@ namespace FsbSolidWorksAddin
             return p.Flip
                 ? new double[] { 1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, (p.Z + p.H) / 1000.0, 1, 0, 0, 0 }
                 : new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, p.Z / 1000.0, 1, 0, 0, 0 };
+        }
+
+        /// <summary>
+        /// What makes two stacks the same: every part (library file, name, place, turned over or not) and the thickness of
+        /// everything it fastens. One line each, so the stack file stays readable.
+        /// </summary>
+        public string Signature()
+        {
+            var inv = CultureInfo.InvariantCulture;
+            return string.Join("\n", Parts.Select(p => "part " + p.Path + " | " + p.File + " | z " + p.Z.ToString("0.###", inv) + " | h " + p.H.ToString("0.###", inv) + (p.Flip ? " | turned over" : ""))
+                .Concat(Plates.Select(t => "fastens " + t)).Concat(new[] { "material " + Material }));
+        }
+
+        /// <summary>&lt;name&gt;.stack.txt beside &lt;name&gt;.SLDASM: the stack it was built from, so the name can be reused for the same stack.</summary>
+        public static string StackFile(string subPath)
+        {
+            return Path.ChangeExtension(subPath, ".stack.txt");
+        }
+
+        public static void WriteStackFile(string subPath, string signature, string seatName)
+        {
+            File.WriteAllText(StackFile(subPath), "Fastener Stack Builder: the stack in " + Path.GetFileName(subPath)
+                + ". The add-in compares it before it reuses the name; do not edit.\n" + signature + "\nseat " + (seatName ?? "") + "\n");
+        }
+
+        /// <summary>The recorded signature and the component that sits on the plate; false when there is no stack file.</summary>
+        public static bool ReadStackFile(string subPath, out string signature, out string seatName)
+        {
+            signature = seatName = null;
+            string file = StackFile(subPath);
+            if (!File.Exists(file)) return false;
+            string[] lines = File.ReadAllText(file).Replace("\r", "").Split('\n');
+            signature = string.Join("\n", lines.Where(l => new[] { "part ", "fastens ", "material " }.Any(k => l.StartsWith(k, StringComparison.Ordinal))));
+            seatName = lines.Where(l => l.StartsWith("seat ", StringComparison.Ordinal)).Select(l => l.Substring(5)).FirstOrDefault();
+            if (seatName == "") seatName = null;
+            return true;
         }
 
         /// <summary>

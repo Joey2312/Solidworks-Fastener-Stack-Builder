@@ -33,7 +33,8 @@ namespace FsbSolidWorksAddin
     {
         public bool NoAssembly;                                  // no parent assembly: the sub-assembly was left open on its own
         public string SubAssembly;                               // full path of the saved .SLDASM, null when it failed
-        public bool AtEdge, Mated;                               // placed on the circular edge selected in the assembly; mated there
+        public int Copies, AtEdge, Mated;                        // copies added; of those, placed on a selected circular edge; mated there
+        public bool Reused;                                      // the existing sub-assembly of the same stack was inserted again
         public bool Placing;                                     // Insert Component is waiting for the user to place the part
         public readonly List<string> Lines = new List<string>(); // per-step success or failure lines
     }
@@ -44,8 +45,8 @@ namespace FsbSolidWorksAddin
         string VersionText { get; }
         PartInfo ReadActivePart();
         string ActiveAssemblyTitle();
-        string PlanSubAssembly(string assemblyTitle, string name, out string subPath);
-        InsertReport InsertStack(string assemblyTitle, string name, IList<StackPart> parts, IDictionary<string, string> localSteps, double? seat);
+        string PlanSubAssembly(string assemblyTitle, string name, string signature, out string subPath, out bool reuse);
+        InsertReport InsertStack(string assemblyTitle, string name, IList<StackPart> parts, IDictionary<string, string> localSteps, double? seat, string signature);
         InsertReport InsertPart(string assemblyTitle, string title, string stepPath, bool place);
     }
 
@@ -74,6 +75,7 @@ namespace FsbSolidWorksAddin
         private readonly TextBox nameBox = new TextBox { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Sub-assembly name" };
         private readonly Button insertButton = new Button { AutoSize = true, Text = "Insert into assembly", FlatStyle = FlatStyle.Flat, Margin = new Padding(0, 6, 6, 0) };
         private readonly Button infoButton = new Button { AutoSize = true, Text = "Get Part Info", FlatStyle = FlatStyle.Flat, Margin = new Padding(0, 6, 0, 0) };
+        private readonly Label edgeHint = new Label { AutoSize = true, Dock = DockStyle.Fill, Text = "To mate it into holes, first select one or more hole edges in the assembly (Ctrl+click): each edge gets its own copy.", Margin = new Padding(0, 4, 0, 0) };
         private readonly Label status = new Label { AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 6, 0, 0) };
         private readonly TextBox output = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, Visible = false, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Output", WordWrap = true };
 
@@ -94,7 +96,7 @@ namespace FsbSolidWorksAddin
             buttons.Controls.Add(insertButton);
             buttons.Controls.Add(infoButton);
             strip.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            foreach (Control c in new Control[] { nameLabel, nameBox, buttons, status, output }) strip.Controls.Add(c);
+            foreach (Control c in new Control[] { nameLabel, nameBox, buttons, edgeHint, status, output }) strip.Controls.Add(c);
             output.Height = Font.Height * 5;
             insertButton.Font = infoButton.Font = new Font(Font, FontStyle.Bold);
             Controls.Add(web);        // fill first, so the docked strips take their space from it
@@ -199,7 +201,7 @@ namespace FsbSolidWorksAddin
                 core.NavigationCompleted += (s, e) =>
                 {
                     Log.Write("web: navigation completed " + e.IsSuccess + " " + e.WebErrorStatus);
-                    if (e.IsSuccess) SetStatus("Build the stack above, name the sub-assembly, then press Insert into assembly. To mate it into a hole, first select the hole's circular edge in the assembly.", false);
+                    if (e.IsSuccess) SetStatus("Build the stack above, name the sub-assembly, then press Insert into assembly.", false);
                     else SetStatus("The page did not load (" + e.WebErrorStatus + ").", true);
                 };
                 core.Navigate("https://" + Host + "/index.html");
@@ -324,7 +326,7 @@ namespace FsbSolidWorksAddin
             accent = Css(c, "accent", accent);
             BackColor = strip.BackColor = versionLabel.BackColor = panel;
             ForeColor = ink;
-            versionLabel.ForeColor = nameLabel.ForeColor = muted;
+            versionLabel.ForeColor = nameLabel.ForeColor = edgeHint.ForeColor = muted;
             nameBox.BackColor = output.BackColor = fill;
             nameBox.ForeColor = output.ForeColor = ink;
             StyleButton(insertButton, accent, Color.White);
@@ -393,11 +395,13 @@ namespace FsbSolidWorksAddin
                 }
 
                 string parent = bridge.ActiveAssemblyTitle();
-                string subPath;
-                problem = bridge.PlanSubAssembly(parent, name, out subPath);
+                string subPath, signature = stack.Signature();
+                bool reuse;
+                problem = bridge.PlanSubAssembly(parent, name, signature, out subPath, out reuse);
                 if (problem != null) { SetStatus(problem, true); nameBox.Focus(); return; }
 
-                var paths = stack.Parts.Select(p => p.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                // Reusing the saved sub-assembly of the same stack needs no STEP files.
+                var paths = reuse ? new List<string>() : stack.Parts.Select(p => p.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 Dictionary<string, string> local;
                 try
                 {
@@ -409,15 +413,18 @@ namespace FsbSolidWorksAddin
                     return;
                 }
 
-                SetStatus("Building " + name + " in SolidWorks...", false);
-                InsertReport report = bridge.InsertStack(parent, name, stack.Parts, local, stack.Seat);
+                SetStatus((reuse ? "Inserting the saved " : "Building ") + name + " in SolidWorks...", false);
+                InsertReport report = bridge.InsertStack(parent, name, stack.Parts, local, stack.Seat, signature);
                 ShowOutput(report.Lines.Concat(notes));
                 bool failed = report.SubAssembly == null || report.Lines.Any(l => l.StartsWith("FAILED", StringComparison.Ordinal));
+                string again = report.Reused ? " (the saved sub-assembly of this same stack)" : "";
+                string what = (report.Copies > 1 ? report.Copies + " copies of " + name : name) + again + (report.Copies > 1 ? " were" : " was");
+                string edges = report.AtEdge == 1 ? "the selected edge" : "the " + report.AtEdge + " selected edges";
                 if (failed) SetStatus("The sub-assembly was not completed. See the output below and " + Log.LogPath + ".", true);
-                else if (report.NoAssembly) SetStatus("No assembly was active, so " + name + " was saved and opened on its own: " + report.SubAssembly, false);
-                else if (report.Mated) SetStatus(name + " was inserted and mated to the selected edge in " + parent + ".", false);
-                else if (report.AtEdge) SetStatus(name + " was placed on the selected edge in " + parent + " but not mated: see the output below.", true);
-                else SetStatus(name + " was inserted at the origin of " + parent + ". Mate it into place, or select a hole's circular edge first next time.", false);
+                else if (report.NoAssembly) SetStatus("No assembly was active, so " + name + again + " was opened on its own: " + report.SubAssembly, false);
+                else if (report.AtEdge > 0 && report.Mated == report.AtEdge) SetStatus(what + " inserted and mated to " + edges + " in " + parent + ".", false);
+                else if (report.AtEdge > 0) SetStatus(what + " placed on " + edges + " in " + parent + ", " + report.Mated + " of them mated: see the output below.", true);
+                else SetStatus(what + " inserted at the origin of " + parent + ". Mate it into place, or select hole edges first next time.", false);
                 if (!failed) nameEdited = false; // next stack gets a fresh suggestion
             }
             catch (Exception ex)

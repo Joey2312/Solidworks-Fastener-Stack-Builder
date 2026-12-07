@@ -35,16 +35,22 @@ static class PaneTest
         public string VersionText { get { return "2022 / 30.1 (fake)"; } }
         public PartInfo ReadActivePart() { return new PartInfo { Message = "No document is open. Open a part to read its info." }; }
         public string ActiveAssemblyTitle() { return "Frame.SLDASM"; }
-        public string PlanSubAssembly(string asm, string name, out string subPath)
+        public Dictionary<string, string> Saved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // name -> stack signature
+        public string PlanSubAssembly(string asm, string name, string signature, out string subPath, out bool reuse)
         {
             subPath = Path.Combine(outDir, name + ".SLDASM");
-            return Taken.Contains(name) ? "A sub-assembly called \"" + name + "\" already exists. Choose another name." : null;
+            reuse = Saved.ContainsKey(name) && Saved[name] == signature;
+            if (Taken.Contains(name)) return "A sub-assembly called \"" + name + "\" already exists. Choose another name.";
+            return Saved.ContainsKey(name) && !reuse ? "A sub-assembly called \"" + name + "\" already exists with a different stack. Choose another name." : null;
         }
         public double? Seat;
-        public InsertReport InsertStack(string asm, string name, IList<StackPart> parts, IDictionary<string, string> local, double? seat)
+        public string Signature;
+        public int Edges;   // how many hole edges the fake pretends are selected
+        public InsertReport InsertStack(string asm, string name, IList<StackPart> parts, IDictionary<string, string> local, double? seat, string signature)
         {
-            Name = name; Parts = parts.ToList(); Local = local; Seat = seat;
-            var r = new InsertReport { SubAssembly = Path.Combine(outDir, name + ".SLDASM") };
+            Name = name; Parts = parts.ToList(); Local = local; Seat = seat; Signature = signature;
+            var r = new InsertReport { SubAssembly = Path.Combine(outDir, name + ".SLDASM"), Reused = Saved.ContainsKey(name), Copies = Math.Max(1, Edges), AtEdge = Edges, Mated = Edges };
+            Saved[name] = signature;
             r.Lines.Add("OK      fake insert of " + parts.Count + " parts");
             return r;
         }
@@ -166,6 +172,35 @@ static class PaneTest
         double det = xf[0] * (xf[4] * xf[8] - xf[5] * xf[7]) - xf[1] * (xf[3] * xf[8] - xf[5] * xf[6]) + xf[2] * (xf[3] * xf[7] - xf[4] * xf[6]);
         Check(Math.Abs(seatPt[0] - 0.1) + Math.Abs(seatPt[1] - 0.2) + Math.Abs(seatPt[2] - 0.3) < 1e-12 && Math.Abs(xf[7] + 1) < 1e-12 && Math.Abs(det - 1) < 1e-12,
             "PlaceAt puts the seat on the edge centre with the bolt axis into the plate (rotation det " + det + ")");
+
+        // 4b. A name already used: the same stack (parts, places, plate thicknesses) is inserted again, any other is refused.
+        Check(bridge.Signature != null && bridge.Signature.Contains("\nfastens plate ") && bridge.Signature.Contains("part " + bridge.Parts[0].Path),
+            "the stack's signature lists its parts and plate thicknesses: " + (bridge.Signature ?? "").Replace("\n", " / "));
+        Func<string, string> sig = plate => { var s = new StackExport(); s.Parts.AddRange(bridge.Parts); s.Plates.Add(plate); return s.Signature(); };
+        Check(sig("plate 10") == sig("plate 10") && sig("plate 10") != sig("plate 12"), "a different plate thickness makes a different stack");
+        string subFile = Path.Combine(outDir, "Stack file test.SLDASM"), readSig, readSeat;
+        StackExport.WriteStackFile(subFile, bridge.Signature, "M8.Plain washer-1");
+        Check(StackExport.ReadStackFile(subFile, out readSig, out readSeat) && readSig == bridge.Signature && readSeat == "M8.Plain washer-1"
+            && !StackExport.ReadStackFile(Path.Combine(outDir, "No such.SLDASM"), out readSig, out readSeat), "the stack file round-trips the signature and the seat part");
+        bridge.Name = null;
+        pane.NameBox.Text = "Bracket bolt A";
+        insert.PerformClick();   // same name, same stack
+        Check(await Until(() => Task.FromResult(bridge.Name != null), 60000) && bridge.Local.Count == 0 && pane.StatusText.Contains("saved sub-assembly of this same stack"),
+            "the same name with the same stack inserts the saved sub-assembly again, with no STEP files: " + pane.StatusText);
+        bridge.Saved["Bracket bolt A"] = "another stack";
+        bridge.Name = null;
+        pane.NameBox.Text = "Bracket bolt A";
+        insert.PerformClick();
+        await Task.Delay(300);
+        Check(bridge.Name == null && pane.StatusText.Contains("different stack"), "the same name with a different stack is refused: " + pane.StatusText);
+
+        // 4c. Several hole edges selected: one copy each, all mated.
+        bridge.Edges = 3;
+        pane.NameBox.Text = "Three holes";
+        insert.PerformClick();
+        Check(await Until(() => Task.FromResult(bridge.Name == "Three holes"), 60000) && pane.StatusText.Contains("3 copies of Three holes were inserted and mated to the 3 selected edges"),
+            "three selected edges: the status reports three mated copies: " + pane.StatusText);
+        bridge.Edges = 0;
 
         // 5. The page's own "Download STEP" requests go through the same handler.
         await Js(pane, "window.__t=null;fetch('step/index.json').then(r=>window.__t=r.status+' '+r.headers.get('content-type')).catch(e=>window.__t='error '+e)");

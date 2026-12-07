@@ -27,7 +27,8 @@ window.fsbExport=function(){
   /* seat: the top surface of the first plate (the add-in mates the part sitting on it to an edge picked in SolidWorks) */
   var plates=(m.eff||[]).filter(function(r){ return r.t==="plate"||r.t==="tapped"; });
   var out={title:m.title,noun:m.noun,jc:jc,material:jc?JCNAME[state.jcMat]:"",warnings:m.warnings.slice(),parts:[],missing:[],
-    seat:plates.length?Math.min.apply(null,plates.map(function(r){ return r.y; })):null};
+    seat:plates.length?Math.min.apply(null,plates.map(function(r){ return r.y; })):null,
+    plates:plates.map(function(r){ return r.t+" "+r.h; })};   /* "plate 10": part of what makes two stacks the same */
   var size=m.rivet?m.key:SZ[i], name=H.card+" "+m.title, ls=((STEPIDX[cat]||{})[key]||{})[size], jr=jc?jcPart("bolt"):N;
   if(m.rod){ out.missing.push(name+": threaded rod is cut to length, and the library only holds the 1000 mm stock bar"); }
   else if(!m.rivet&&Math.abs(m.p-PITCH[i][0])>1e-9){ out.missing.push(name+": the STEP library has coarse-pitch screws only"); }
