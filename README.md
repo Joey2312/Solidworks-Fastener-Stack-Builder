@@ -119,6 +119,19 @@ FsbSolidWorksAddin\
    washer under the head, else the head) gets a Coincident mate with the plate face and a Concentric mate between its
    round edge and the selected edge. The page exports the top plate's height as `seat` for this. With nothing
    selected the stack goes to the origin as before; if a mate is refused it stays placed and the output says why.
+11. **Material.** Every fastener has a material and a coating (`tools\materials.js`): SS 304/316/316L/303, MS, MS
+   8.8/10.9/12.9, spring steel, brass, aluminium, titanium, nylon × plain, black, Zn, ZnY, Zn-Ni, zinc flake, HDG, Ni.
+   Modify changes only the selected part; **Apply to whole stack** copies it to all; the Build tab sets the whole stack.
+   Nuts and washers of a bolt grade get the matching class (12.9 bolt → class 12 nut, 300 HV washer). The material is
+   in the file name, the parts list, the JC number, and on insert: the closest SolidWorks material (mass) plus custom
+   properties Material, Grade, Finish, JC Part Number. Only newly imported parts get it; another material is another file.
+12. **Extra parts** (`step\jcx`, built from the JC datasheets by `OpenCAD\fasteners\addin.py`, metric only): bolts and
+   machine screws, nuts, washers, rivet and clinch nuts, studs, weld studs, standoffs, spacers. All are in Search;
+   rivet/clinch nuts, standoffs and spacers can also be added to a stack. Bolts have modelled threads (fully threaded
+   over 50 mm: 50 mm from the tip). They ship as `x.step.gz` and are unpacked to the cache on first use.
+   **Clinch and weld studs** are bolt types (Clinch stud, Heavy clinch stud, Weld stud ISO 13918 / DIN 32501): a clinch
+   stud's head is pressed flush into the first plate, a weld stud's head sits on it; washers and nuts go on the far side.
+   The Build tab's part list has a search box ("standoff", "spacer", "rivet nut").
 
 ## 3. Build
 
@@ -143,6 +156,10 @@ Only SolidWorks 2021 members are called directly (all of them, including `NewDoc
 through `VersionHelper.TryInvokeIfAtLeast`. No install path, version or year appears in the code.
 
 To build without admin rights, add `/p:RegisterForComInterop=false`.
+
+`BundleSite.ps1 -Library <folder>` takes the extra parts (default `..\..\OpenCAD\out\fasteners\addin`). Without the
+.NET 4.8 developer pack, add `"/p:FrameworkPathOverride=<...>\build\.NETFramework\v4.8"` from the NuGet package
+`Microsoft.NETFramework.ReferenceAssemblies.net48`.
 
 ## 4. Registration (64-bit regasm)
 

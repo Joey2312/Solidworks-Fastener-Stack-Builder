@@ -12,13 +12,14 @@
    strip under the page can suggest a sub-assembly name and use the page's colours. */
 function fsbStepMissing(r){   /* the reason the page offers no STEP for an item, or "" when it does */
   var i=cur.i, pl=STEPIDX.part&&STEPIDX.part[r.t];
+  if(r.def.x){ return ""; }
   if(!pl||pl.indexOf(SZ[i])<0){ return "no STEP file in the library"; }
-  if(jcOn()){ var jr=jcPart(r.id); if(!jr||jr.none){ return "not in the JC Fasteners datasheets in "+JCNAME[state.jcMat]; } }
   return "";
 }
 /* The name the page gives the file in its "Download STEP" link, e.g. "M6x35.Allen bolt partly threaded-B6A0206035"
    (size.type-JC part number; no part number outside JC mode). The add-in names the imported part the same. */
 function fsbFile(dim,type,pn){ return stepName(dim,type,pn).replace(/\.step$/,""); }
+function fsbMat(m,pn){ return {text:m.text,grade:m.grade,finish:m.finish,sw:m.sw,pn:pn||""}; }
 window.fsbExport=function(){
   var m=cur;
   if(!m){ return {error:"The stack is not ready yet."}; }
@@ -26,18 +27,22 @@ window.fsbExport=function(){
   var jc=jcOn(), i=m.i, cat=jc?"jc":"std", key=m.rivet?"rivet":state.head, H=HEADS[key];
   /* seat: the top surface of the first plate (the add-in mates the part sitting on it to an edge picked in SolidWorks) */
   var plates=(m.eff||[]).filter(function(r){ return r.t==="plate"||r.t==="tapped"; });
-  var out={title:m.title,noun:m.noun,jc:jc,material:jc?JCNAME[state.jcMat]:"",warnings:m.warnings.slice(),parts:[],missing:[],
+  var out={title:m.title,noun:m.noun,jc:jc,warnings:m.warnings.slice(),parts:[],missing:[],
     seat:plates.length?Math.min.apply(null,plates.map(function(r){ return r.y; })):null,
     plates:plates.map(function(r){ return r.t+" "+r.h; })};   /* "plate 10": part of what makes two stacks the same */
-  var size=m.rivet?m.key:SZ[i], name=H.card+" "+m.title, ls=((STEPIDX[cat]||{})[key]||{})[size], jr=jc?jcPart("bolt"):N;
+  var size=m.rivet?m.key:SZ[i], name=H.card+" "+m.title, ls=H.x?H.lens(i):((STEPIDX[cat]||{})[key]||{})[size], jr=jc||H.x?jcPart("bolt"):N;
   if(m.rod){ out.missing.push(name+": threaded rod is cut to length, and the library only holds the 1000 mm stock bar"); }
   else if(!m.rivet&&Math.abs(m.p-PITCH[i][0])>1e-9){ out.missing.push(name+": the STEP library has coarse-pitch screws only"); }
   else if(!m.isStock||!ls||ls.indexOf(m.L)<0){ out.missing.push(name+": "+m.L+" mm is not a stock length in the STEP library"); }
-  else if(jc&&(!jr||jr.none||jr.custom)){ out.missing.push(name+": not in the JC Fasteners datasheets in "+JCNAME[state.jcMat]); }
+  else if(jc&&(!jr||jr.custom)){ out.missing.push(name+": not in the JC Fasteners datasheets"); }
+  else if(H.x){   /* a stud's file has its origin under the head, which a clinch stud has pressed into the plate */
+    var sf=H.file(i,m.L), spn=jr&&jr.pn||"", sx=H.x.filter(function(f){ return FSBX[f].parts[sf]&&(!spn||FSBX[f].parts[sf].pn.indexOf(spn)>=0); })[0]||H.x[0];
+    out.parts.push({path:"jcx/"+sx+"/"+sf+".step",file:fsbFile(sf,H.card+" "+matOf("bolt").text,spn),mat:fsbMat(matOf("bolt"),spn),name:name,z:m.under+m.headIn,h:0,flip:false,bolt:true,top:m.under-m.above,tip:m.tip});
+  }
   else {
     /* Bolt and rivet files have their origin on the underside of the head (a rivet's pull mandrel sticks up above it).
        top: where the page draws the top of the head, for the self-check of the library frame */
-    out.parts.push({path:cat+"/"+key+"/"+size+"x"+m.L+".step",file:fsbFile(size+"x"+m.L,H.card,jc?jr.pn:""),name:name,z:m.rivet?0:m.under,h:0,flip:false,bolt:true,
+    out.parts.push({path:cat+"/"+key+"/"+size+"x"+m.L+".step",file:fsbFile(size+"x"+m.L,H.card+" "+matOf("bolt").text,jc&&jr.pn||""),mat:fsbMat(matOf("bolt"),jc&&jr.pn),name:name,z:m.rivet?0:m.under,h:0,flip:false,bolt:true,
       top:m.rivet?-m.R.hk:m.under-m.above,tip:m.rivet?N:m.tip});
   }
   (m.eff||[]).forEach(function(r){
@@ -45,7 +50,11 @@ window.fsbExport=function(){
     var nm=r.def.label+" "+SZ[i], why=fsbStepMissing(r), ext=r.ext||0;
     if(why){ out.missing.push(nm+": "+why); return; }
     var pn=jc?(jcPart(r.id)||{}).pn:"";
-    out.parts.push({path:"part/"+r.t+"/"+SZ[i]+".step",file:fsbFile(SZ[i],ITEMS[r.t].label,pn),name:nm,z:r.flip?r.y-ext:r.y,h:r.h+ext,flip:!!r.flip,bolt:false});
+    var x=r.def.x, dim=x?xName(x,i):SZ[i], z0=r.def.z0?r.def.z0(i):0, mo=matOf(r.id);
+    /* z0: how far the file's origin lies below the part's top; inv: the file's far end faces the bolt, so it is turned over
+       exactly when the others are not */
+    out.parts.push({path:x?"jcx/"+x+"/"+dim+".step":"part/"+r.t+"/"+SZ[i]+".step",file:fsbFile(dim,ITEMS[r.t].label+" "+mo.text,pn||""),mat:fsbMat(mo,pn),name:nm,
+      z:r.flip?r.y-ext-z0:r.y+z0,h:r.h+ext,flip:r.def.inv?!r.flip:!!r.flip,bolt:false});
   });
   return out;
 };
@@ -89,7 +98,7 @@ var fsbTab=null;
   fsbTab=function(t){
     document.body.setAttribute("data-fsb-tab",t);
     Array.prototype.forEach.call(bar.children,function(b){ var on=b.dataset.t===t; b.setAttribute("aria-selected",on); b.tabIndex=on?0:-1; });
-    if(t==="modify"&&$("insp").classList.contains("min")){ $("insp").classList.remove("min"); renderInspector(); }
+    if(t==="modify"&&$("insp").classList.contains("min")){ $("insp").classList.remove("min"); if(cur){ renderInspector(); } }   /* no stack yet while the page loads */
     try{ localStorage.setItem("fsb-tab",t); }catch(e){}
     window.scrollTo(0,0);
   };
@@ -110,7 +119,7 @@ var fsbTab=null;
    to the open assembly, named like the page's Download STEP. */
 var fsbFindCat="all", fsbFindRefresh=null;
 function fsbFindRun(q,cat){
-  var out=[], words=[], size=N, len=N, jc=jcOn(), lib=STEPIDX&&STEPIDX[jc?"jc":"std"]||{}, parts=STEPIDX&&STEPIDX.part||{};
+  var fk=mat.find||mat.def, out=[], words=[], size=N, len=N, jc=jcOn(), lib=STEPIDX&&STEPIDX[jc?"jc":"std"]||{}, parts=STEPIDX&&STEPIDX.part||{};
   q=(q||"").toLowerCase().replace(/×/g,"x").replace(/\b(m\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)\b/g,"$1x$2");
   q.split(/[\s,]+/).forEach(function(w){
     var m=/^m(\d+(?:\.\d+)?)(?:x(\d+(?:\.\d+)?))?$/.exec(w);
@@ -128,8 +137,8 @@ function fsbFindRun(q,cat){
         if(size&&sz!==size){ return; }
         lib[key][sz].forEach(function(L){
           if(len!=N&&Math.abs(L-len)>1e-9){ return; }
-          var pn=jc?((jcRec(key,sz,L)||{}).pn||""):"";
-          out.push({path:(jc?"jc":"std")+"/"+key+"/"+sz+"x"+L+".step",file:fsbFile(sz+"x"+L,H.card,pn),name:H.card+" "+sz+" × "+L,sub:H.std+(pn?" · JC "+pn:"")});
+          var pn=jc?((jcRec(key,sz,L,jcCode(fk,"bolt"))||{}).pn||""):"";
+          out.push({path:(jc?"jc":"std")+"/"+key+"/"+sz+"x"+L+".step",file:fsbFile(sz+"x"+L,H.card+" "+matInfo(fk,"bolt").text,pn),pn:pn,kind:"bolt",name:H.card+" "+sz+" × "+L,sub:H.std+(pn?" · JC "+pn:"")});
         });
       });
     });
@@ -139,19 +148,30 @@ function fsbFindRun(q,cat){
     if(!it||(cat!=="all"&&cat!==g)||!has([t,it.label,it.std||"",g].join(" "))){ return; }
     parts[t].forEach(function(sz){
       if(size&&sz!==size){ return; }
-      var pn=jc?((jcRec(t,sz,N)||{}).pn||""):"";
-      if(jc&&!pn){ return; }                           /* JC mode lists what the JC datasheets sell */
-      out.push({path:"part/"+t+"/"+sz+".step",file:fsbFile(sz,it.label,pn),name:it.label+" "+sz,sub:(it.std||"")+(pn?" · JC "+pn:"")});
+      if(jc&&!jcAny(t,sz)){ return; }                  /* JC mode lists what the JC datasheets sell, in any material */
+      var pn=jc?((jcRec(t,sz,N,jcCode(fk,kindOf(t)))||{}).pn||""):"";
+      out.push({path:"part/"+t+"/"+sz+".step",file:fsbFile(sz,it.label+" "+matInfo(fk,kindOf(t)).text,pn),pn:pn,kind:kindOf(t),name:it.label+" "+sz,sub:(it.std||"")+(pn?" · JC "+pn:"")});
     });
   }); }
+  Object.keys(FSBX).forEach(function(f){   /* the extra library, in both catalogues */
+    var F=FSBX[f], g=F.group; if(cat!=="all"&&cat!==g){ return; }
+    var kind=g==="nuts"||g==="rivetnuts"?"nut":g==="washers"?"washer":"bolt";
+    var hay=[f,F.label,{bolts:"bolt screw",nuts:"nut",washers:"washer",rivetnuts:"rivet nut blind nut rivnut",studs:"stud",weldstuds:"weld stud",standoffs:"standoff stand off",spacers:"spacer"}[g]].join(" ").replace(/-/g," ")+" "+f;
+    Object.keys(F.parts).forEach(function(n){
+      var P=F.parts[n]; if((size&&xSize(n)!==size)||(len!=N&&!(P.L!=N&&Math.abs(P.L-len)<1e-9))||!has(hay+" "+n)){ return; }
+      var pn=pnFor(P.pn,fk,kind);
+      out.push({path:"jcx/"+f+"/"+n+".step",file:fsbFile(n,F.label+" "+matInfo(fk,kind).text,pn),pn:pn,kind:kind,name:F.label+" "+n.replace("x"," × "),sub:"Datasheet "+F.code+(pn?" · JC "+pn:"")});
+    });
+  });
   return out;
 }
 (function(){
   var box=document.createElement("div"); box.className="step"; box.id="fsbFind"; box.setAttribute("data-fsb-pane","search");
   box.innerHTML='<div class="label">Find a part</div>'
     +'<input type="search" id="fsbQ" placeholder="e.g. M8x25 allen, M10 nyloc, washer M6" aria-label="Find a part in the library" autocomplete="off">'
-    +'<div class="chips" id="fsbCats" role="group" aria-label="Show">'+[["all","All"],["bolts","Screws & bolts"],["nuts","Nuts"],["washers","Washers"]].map(function(c){
+    +'<div class="chips" id="fsbCats" role="group" aria-label="Show">'+[["all","All"],["bolts","Screws & bolts"],["nuts","Nuts"],["washers","Washers"]].concat(XG).map(function(c){
       return '<button type="button" class="chip" data-c="'+c[0]+'" aria-pressed="'+(c[0]==="all")+'">'+c[1]+'</button>'; }).join("")+'</div>'
+    +'<div id="fsbFindMat"></div>'
     +'<label class="fsbPl"><input type="checkbox" id="fsbPlace"> Place with the mouse (as Insert Component does)</label>'
     +'<p class="hint" id="fsbCount"></p><div id="fsbRes"></div>';
   $("catStep").parentNode.insertBefore(box,$("catStep"));
@@ -164,6 +184,7 @@ function fsbFindRun(q,cat){
   document.head.appendChild(st);
   var shown=[];
   function run(){
+    $("fsbFindMat").innerHTML=matSelects(mat.find||mat.def,"");
     shown=fsbFindRun($("fsbQ").value,fsbFindCat);
     var n=shown.length, list=shown.slice(0,60);
     $("fsbCount").textContent=!$("fsbQ").value.trim()&&fsbFindCat==="all"?"Type a size and a name, or pick a group.":
@@ -171,10 +192,11 @@ function fsbFindRun(q,cat){
     $("fsbRes").innerHTML=list.map(function(r,i){ return '<div class="fsbR"><span><b>'+esc(r.name)+'</b><small>'+esc(r.sub)+'</small></span><button type="button" data-i="'+i+'">Insert</button></div>'; }).join("");
   }
   $("fsbQ").addEventListener("input",run);
+  $("fsbFindMat").addEventListener("change",function(){ mat.find=matRead(this); run(); });
   $("fsbCats").addEventListener("click",function(e){ var b=e.target.closest("[data-c]"); if(!b){ return; } fsbFindCat=b.dataset.c;
     Array.prototype.forEach.call(this.children,function(c){ c.setAttribute("aria-pressed",c===b); }); run(); });
   $("fsbRes").addEventListener("click",function(e){ var b=e.target.closest("button[data-i]"); if(!b){ return; } var r=shown[+b.dataset.i];
-    try{ chrome.webview.postMessage({type:"fsb-insert-part",path:r.path,file:r.file,name:r.name,place:$("fsbPlace").checked}); }catch(err){} });
+    try{ chrome.webview.postMessage({type:"fsb-insert-part",path:r.path,file:r.file,name:r.name,place:$("fsbPlace").checked,mat:fsbMat(matInfo(mat.find||mat.def,r.kind),r.pn)}); }catch(err){} });
   /* on by default (the user asked for it); the choice is remembered */
   try{ $("fsbPlace").checked=localStorage.getItem("fsb-place")!=="0"; }catch(e){ $("fsbPlace").checked=true; }
   $("fsbPlace").addEventListener("change",function(){ try{ localStorage.setItem("fsb-place",this.checked?"1":"0"); }catch(e){} });
@@ -184,8 +206,9 @@ function fsbFindRun(q,cat){
 })();
 function fsbChips(){
   var c=$("fsbChips"); if(!c){ return; }
-  var items=(cur&&cur.bom)||[];
-  c.innerHTML=items.length?items.map(function(it){ return '<button type="button" data-id="'+esc(it.id)+'" aria-pressed="'+(it.id===sel)+'"><b>'+esc(String(it.n))+'</b>'+esc(it.name)+'</button>'; }).join("")
+  /* one chip per fastener of the stack, so one of two equal washers can get its own material */
+  var items=cur&&cur.bom&&cur.bom.length?[cur.bom[0]].concat((cur.eff||[]).filter(function(r){ return r.def.nut||r.t.indexOf("w-")===0; }).map(function(r){ return {id:r.id,n:r.n,name:r.def.label}; })):[];
+  c.innerHTML=items.length?items.map(function(it){ return '<button type="button" data-id="'+esc(it.id)+'" aria-pressed="'+(it.id===sel)+'"><b>'+esc(String(it.n))+'</b>'+esc(it.name)+' · '+esc(matOf(it.id).text)+'</button>'; }).join("")
     +(sel==null?'<p>Pick a part to see its dimensions and change it.</p>':''):'<p>Build a stack first.</p>';
 }
 (function(){

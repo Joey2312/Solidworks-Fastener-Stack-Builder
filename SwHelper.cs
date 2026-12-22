@@ -205,10 +205,10 @@ namespace FsbSolidWorksAddin
                     var titles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (StackPart p in parts)
                     {
-                        if (files.ContainsKey(p.Path)) continue;
+                        if (files.ContainsKey(p.Key)) continue;
                         string title = SubAssemblyName.FileName(p.File);
-                        if (title == null || !titles.Add(title)) { title = SiteFiles.LocalTitle(p.Path); titles.Add(title); }
-                        files[p.Path] = OpenOrImport(localSteps[p.Path], Path.Combine(folder, title + ".sldprt"), opened, report);
+                        if (title == null || !titles.Add(title)) { title = SiteFiles.LocalTitle(p.Path) + (p.Material == null ? "" : " " + p.Material.Text); titles.Add(title); }
+                        files[p.Key] = OpenOrImport(localSteps[p.Path], Path.Combine(folder, title + ".sldprt"), p.Material, opened, report);
                     }
 
                     // 2. The sub-assembly. NewDocument makes it the active document, which AddComponent5 works on.
@@ -219,7 +219,7 @@ namespace FsbSolidWorksAddin
                     for (int i = 0; i < parts.Count; i++)
                     {
                         StackPart p = parts[i];
-                        Component2 comp = subAsm.AddComponent5(files[p.Path], (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
+                        Component2 comp = subAsm.AddComponent5(files[p.Key], (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig, "", false, "", 0, 0, 0);
                         if (comp == null) throw new InvalidOperationException("AddComponent5 returned no component for " + p.Name);
                         Place(sub, subAsm, comp, math, StackExport.Transform(p));
                         if (i == seatIndex) seatName = comp.Name2;
@@ -295,7 +295,7 @@ namespace FsbSolidWorksAddin
         /// assembly in Fasteners\, as for stacks) and added to the assembly that was active at the click, at its origin.
         /// With no assembly open, the part is opened on its own. report.SubAssembly holds the .sldprt path.
         /// </summary>
-        public InsertReport InsertPart(string assemblyTitle, string title, string stepPath, bool place)
+        public InsertReport InsertPart(string assemblyTitle, string title, string stepPath, bool place, PartMaterial material)
         {
             var report = new InsertReport();
             var opened = new List<string>();
@@ -313,7 +313,7 @@ namespace FsbSolidWorksAddin
                     ? Path.Combine(Path.GetDirectoryName(parentPath), "Fasteners")
                     : Path.Combine(SiteFiles.CacheRoot, "parts", "sw" + major);
                 Directory.CreateDirectory(folder);
-                string sldprt = OpenOrImport(stepPath, Path.Combine(folder, title + ".sldprt"), opened, report);
+                string sldprt = OpenOrImport(stepPath, Path.Combine(folder, title + ".sldprt"), material, opened, report);
                 report.SubAssembly = sldprt;
                 report.Lines.Add("PART    " + sldprt);
                 if (parent == null)
@@ -623,12 +623,30 @@ namespace FsbSolidWorksAddin
         }
 
         /// <summary>
+        /// Gives a newly imported part its material: the closest one in SolidWorks' database (mass, appearance), and the exact
+        /// grade, coating and JC part number as custom properties for the BOM. Only new imports: a saved part keeps what it has,
+        /// and the file name carries the material, so another material is another file.
+        /// </summary>
+        private static void ApplyMaterial(IModelDoc2 doc, PartMaterial m, string file, InsertReport report)
+        {
+            string database;
+            ((IPartDoc)doc).SetMaterialPropertyName2("", "SOLIDWORKS Materials", m.SwName);
+            string got = ((IPartDoc)doc).GetMaterialPropertyName2("", out database);
+            bool set = string.Equals(got, m.SwName, StringComparison.OrdinalIgnoreCase);
+            if (!set) report.Lines.Add("NOTE    " + file + ": SolidWorks has no material \"" + m.SwName + "\", so its mass uses the default density.");
+            ICustomPropertyManager props = doc.Extension.get_CustomPropertyManager("");
+            foreach (var kv in new[] { new[] { "Material", m.Text }, new[] { "Grade", m.Grade }, new[] { "Finish", m.Finish }, new[] { "JC Part Number", m.PartNumber } })
+                if (!string.IsNullOrEmpty(kv[1])) props.Add3(kv[0], (int)swCustomInfoType_e.swCustomInfoText, kv[1], (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
+            report.Lines.Add("MATERIAL " + file + ": " + m.Text + (set ? " (SolidWorks: " + got + ")" : ""));
+        }
+
+        /// <summary>
         /// Returns the path of a loaded .sldprt for this part, adding the titles it opened to <paramref name="opened"/>.
         /// Reuses a document that is already open (including one with the same file name from another folder, since
         /// SolidWorks cannot hold two documents with one name), then an existing file, and only then imports the STEP.
         /// An existing file older than its library STEP (the library was updated since) is imported again over it.
         /// </summary>
-        private string OpenOrImport(string stepPath, string sldprt, List<string> opened, InsertReport report)
+        private string OpenOrImport(string stepPath, string sldprt, PartMaterial material, List<string> opened, InsertReport report)
         {
             string fileName = Path.GetFileName(sldprt);
             foreach (IModelDoc2 d in OpenDocuments())
@@ -659,6 +677,7 @@ namespace FsbSolidWorksAddin
                 try { swApp.CloseDoc(doc.GetTitle()); } catch (Exception ex) { Log.Write("CloseDoc import: " + ex.Message); }
                 throw new InvalidOperationException(Path.GetFileName(stepPath) + " imported as an assembly; only single parts are supported");
             }
+            if (material != null) ApplyMaterial(doc, material, Path.GetFileName(sldprt), report);
             int saveErrors = 0, saveWarnings = 0;
             bool saved = doc.Extension.SaveAs(sldprt, (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
                 (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, ref saveErrors, ref saveWarnings);

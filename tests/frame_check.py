@@ -14,13 +14,15 @@ import json
 import math
 import re
 import sys
+import gzip
 from pathlib import Path
 
 TOL = 0.05  # mm
 
 
 def vertices(step: Path) -> list[tuple[float, float, float]]:
-    text = step.read_text(errors="replace")
+    gz = Path(str(step) + ".gz")   # threaded bolts ship as x.step.gz
+    text = gzip.decompress(gz.read_bytes()).decode(errors="replace") if not step.exists() and gz.exists() else step.read_text(errors="replace")
     points = {m.group(1): tuple(float(v) for v in m.group(2).split(","))
               for m in re.finditer(r"#(\d+)\s*=\s*CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(([^)]*)\)\s*\)", text)}
     refs = re.findall(r"VERTEX_POINT\s*\(\s*'[^']*'\s*,\s*#(\d+)\s*\)", text)

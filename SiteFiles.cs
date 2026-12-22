@@ -3,6 +3,7 @@
 // Fully offline: nothing is ever downloaded.
 using System;
 using System.IO;
+using System.IO.Compression;
 
 namespace FsbSolidWorksAddin
 {
@@ -18,7 +19,24 @@ namespace FsbSolidWorksAddin
         public static string Step(string relative)
         {
             string local = Path.Combine(StepRoot, Normalize(relative).Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(local) && File.Exists(local + ".gz")) return Unpack(local + ".gz", relative);
             if (!File.Exists(local)) throw new FileNotFoundException("step/" + relative + " is not in the add-in's STEP library (" + StepRoot + ").");
+            return local;
+        }
+
+        /// <summary>The threaded parts ship compressed (x.step.gz): unpacked once to the cache, dated like the library file.</summary>
+        private static string Unpack(string gz, string relative)
+        {
+            string local = Path.Combine(CacheRoot, "step", Normalize(relative).Replace('/', Path.DirectorySeparatorChar));
+            DateTime stamp = File.GetLastWriteTimeUtc(gz);
+            if (File.Exists(local) && File.GetLastWriteTimeUtc(local) == stamp) return local;
+            Directory.CreateDirectory(Path.GetDirectoryName(local));
+            string part = local + ".part";
+            using (var source = new GZipStream(File.OpenRead(gz), CompressionMode.Decompress))
+            using (var target = File.Create(part)) source.CopyTo(target);
+            File.SetLastWriteTimeUtc(part, stamp);
+            if (File.Exists(local)) File.Delete(local);
+            File.Move(part, local);
             return local;
         }
 

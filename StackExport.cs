@@ -9,6 +9,22 @@ using System.Web.Script.Serialization;
 
 namespace FsbSolidWorksAddin
 {
+    /// <summary>What a fastener is made of, as chosen in the pane.</summary>
+    public sealed class PartMaterial
+    {
+        public string Text;     // "MS 12.9 Zn-Ni", also part of the file name
+        public string Grade, Finish, PartNumber;
+        public string SwName;   // the closest material in SolidWorks' own database
+
+        public static PartMaterial From(object o)
+        {
+            var d = o as Dictionary<string, object>;
+            if (d == null) return null;
+            Func<string, string> s = k => { object v; return d.TryGetValue(k, out v) ? Convert.ToString(v, CultureInfo.InvariantCulture) : ""; };
+            return new PartMaterial { Text = s("text"), Grade = s("grade"), Finish = s("finish"), PartNumber = s("pn"), SwName = s("sw") };
+        }
+    }
+
     /// <summary>One fastener of the stack, as the page placed it.</summary>
     public sealed class StackPart
     {
@@ -19,6 +35,10 @@ namespace FsbSolidWorksAddin
         public double H;        // mm, height of the part (used when it is flipped)
         public bool Flip;       // turned over: spans Z..Z+H face down
         public bool Bolt;
+        public PartMaterial Material;
+
+        /// <summary>One SolidWorks part per library file and material.</summary>
+        public string Key { get { return Path + "|" + (Material == null ? "" : Material.Text); } }
     }
 
     /// <summary>The page's current stack: parts that have a STEP file, and the ones that do not, with the reason.</summary>
@@ -62,6 +82,7 @@ namespace FsbSolidWorksAddin
                     H = Num(p, "h"),
                     Flip = p.TryGetValue("flip", out v) && v is bool && (bool)v,
                     Bolt = p.TryGetValue("bolt", out v) && v is bool && (bool)v,
+                    Material = PartMaterial.From(p.TryGetValue("mat", out v) ? v : null),
                 });
             }
             return x;
@@ -87,7 +108,7 @@ namespace FsbSolidWorksAddin
         public string Signature()
         {
             var inv = CultureInfo.InvariantCulture;
-            return string.Join("\n", Parts.Select(p => "part " + p.Path + " | " + p.File + " | z " + p.Z.ToString("0.###", inv) + " | h " + p.H.ToString("0.###", inv) + (p.Flip ? " | turned over" : ""))
+            return string.Join("\n", Parts.Select(p => "part " + p.Path + " | " + p.File + " | z " + p.Z.ToString("0.###", inv) + " | h " + p.H.ToString("0.###", inv) + (p.Flip ? " | turned over" : "") + (p.Material == null ? "" : " | " + p.Material.Text))
                 .Concat(Plates.Select(t => "fastens " + t)).Concat(new[] { "material " + Material }));
         }
 

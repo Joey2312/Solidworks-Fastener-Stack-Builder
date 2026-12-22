@@ -1,6 +1,6 @@
 # PaneTest.ps1: builds tests\PaneTest.cs against the Release build and runs it, then checks the part frames against the
 # STEP library (tests\frame_check.py). No SolidWorks and no internet needed; needs the WebView2 Runtime.
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\PaneTest.ps1 -OutDir <folder> -RefAsm <net48 reference assemblies> [-Site <site folder>]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\PaneTest.ps1 -OutDir <folder> -RefAsm <net48 reference assemblies> [-Site <folder with step\, default the add-in>]
 param(
     [Parameter(Mandatory = $true)][string]$OutDir,
     [Parameter(Mandatory = $true)][string]$RefAsm,
@@ -8,7 +8,7 @@ param(
     [string]$SwApiDir = "C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\api\redist"
 )
 $ErrorActionPreference = "Stop"
-if (-not $Site) { $Site = Join-Path $PSScriptRoot "..\..\fastener-stack-builder-deploy" }
+if (-not $Site) { $Site = Split-Path $PSScriptRoot -Parent }
 $root = Split-Path $PSScriptRoot -Parent
 $rel = Join-Path $root "bin\x64\Release"
 $bin = Join-Path $OutDir "bin"

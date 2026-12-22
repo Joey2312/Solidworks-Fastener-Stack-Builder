@@ -47,7 +47,7 @@ namespace FsbSolidWorksAddin
         string ActiveAssemblyTitle();
         string PlanSubAssembly(string assemblyTitle, string name, string signature, out string subPath, out bool reuse);
         InsertReport InsertStack(string assemblyTitle, string name, IList<StackPart> parts, IDictionary<string, string> localSteps, double? seat, string signature);
-        InsertReport InsertPart(string assemblyTitle, string title, string stepPath, bool place);
+        InsertReport InsertPart(string assemblyTitle, string title, string stepPath, bool place, PartMaterial material);
     }
 
     [ComVisible(true)]
@@ -292,7 +292,8 @@ namespace FsbSolidWorksAddin
                 if (msg != null && msg.TryGetValue("type", out v) && (v as string) == "fsb-insert-part")
                 {
                     InsertPart(msg.TryGetValue("path", out v) ? v as string : null, msg.TryGetValue("file", out v) ? v as string : null,
-                        msg.TryGetValue("name", out v) ? v as string : null, msg.TryGetValue("place", out v) && v is bool && (bool)v);
+                        msg.TryGetValue("name", out v) ? v as string : null, msg.TryGetValue("place", out v) && v is bool && (bool)v,
+                        PartMaterial.From(msg.TryGetValue("mat", out v) ? v : null));
                     return;
                 }
                 if (msg == null || !msg.TryGetValue("type", out v) || (v as string) != "fsb-state") return;
@@ -443,7 +444,7 @@ namespace FsbSolidWorksAddin
         /// The Search tab's Insert: one library file (path below step/, checked by SiteFiles) added on its own to the
         /// assembly that is active now, named like the page's download ("M8x25.Allen bolt (socket cap)").
         /// </summary>
-        private void InsertPart(string path, string file, string name, bool place)
+        private void InsertPart(string path, string file, string name, bool place, PartMaterial material)
         {
             if (busy) return;
             if (bridge == null) { SetStatus("SolidWorks is not connected.", true); return; }
@@ -457,7 +458,7 @@ namespace FsbSolidWorksAddin
                 string label = string.IsNullOrEmpty(name) ? title : name;
                 string parent = bridge.ActiveAssemblyTitle();
                 SetStatus("Inserting " + label + " in SolidWorks...", false);
-                InsertReport report = bridge.InsertPart(parent, title, step, place);
+                InsertReport report = bridge.InsertPart(parent, title, step, place, material);
                 ShowOutput(report.Lines);
                 if (report.SubAssembly == null || report.Lines.Any(l => l.StartsWith("FAILED", StringComparison.Ordinal)))
                     SetStatus(label + " was not inserted. See the output below and " + Log.LogPath + ".", true);
